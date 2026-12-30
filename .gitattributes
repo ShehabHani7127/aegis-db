@@ -1,0 +1,3 @@
+# Same bytes on every OS: `cargo fmt --check` and golden test files depend on it.
+* text=auto eol=lf
+*.png binary

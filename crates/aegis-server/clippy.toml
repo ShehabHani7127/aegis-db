@@ -1,0 +1,6 @@
+# aegis-server is the one crate that touches the real clock, disk, network and
+# threads, so it opts out of the determinism bans in the workspace clippy.toml.
+# tests/architecture.rs checks that no other crate does.
+
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

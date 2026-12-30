@@ -1,0 +1,30 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.101"
+repository = "https://github.com/ShehabHani7127/aegis-db"
+publish = false
+
+# Every version is declared once, here. A crate opts in with `name.workspace = true`.
+[workspace.dependencies]
+toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+# A database must not turn a recoverable error into a panic by accident. Where a
+# panic is the right answer (a broken invariant), use `expect` with a reason under
+# an explicit `#[expect(clippy::expect_used, reason = "...")]`.
+unwrap_used = "warn"
+expect_used = "warn"
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"

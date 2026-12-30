@@ -1,0 +1,13 @@
+[package]
+name = "aegis-mvcc"
+description = "Multi-version concurrency control and serializable transactions over aegis-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

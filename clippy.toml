@@ -1,0 +1,35 @@
+# Determinism guard rails (DESIGN.md section 9.2, rules DET-1 to DET-5).
+#
+# Everything banned here is a way for the outside world to leak into the core and
+# break "same seed, same trace". Clippy uses the clippy.toml nearest to a crate, so
+# these bans cover every crate by default. Only aegis-server, which talks to the
+# real world, has a clippy.toml of its own that lifts them.
+
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "iteration order is randomised per process; use BTreeMap (DET-1)" },
+    { path = "std::collections::HashSet", reason = "iteration order is randomised per process; use BTreeSet (DET-1)" },
+    { path = "std::hash::RandomState", reason = "randomness comes from the seeded PRNG only (DET-5)" },
+    { path = "std::time::Instant", reason = "take the time from the Clock in aegis-env (DET-2)" },
+    { path = "std::time::SystemTime", reason = "take the time from the Clock in aegis-env (DET-2)" },
+    { path = "std::fs::File", reason = "go through the Disk trait in aegis-env (DET-4)" },
+    { path = "std::fs::OpenOptions", reason = "go through the Disk trait in aegis-env (DET-4)" },
+    { path = "std::net::TcpStream", reason = "go through the network traits in aegis-env (DET-4)" },
+    { path = "std::net::TcpListener", reason = "go through the network traits in aegis-env (DET-4)" },
+    { path = "std::net::UdpSocket", reason = "go through the network traits in aegis-env (DET-4)" },
+]
+
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "tests and core code wait on the simulated clock only (DET-2)" },
+    { path = "std::thread::spawn", reason = "library crates never start threads; the driver decides what runs when (DET-3)" },
+    { path = "std::thread::scope", reason = "library crates never start threads; the driver decides what runs when (DET-3)" },
+    { path = "std::fs::read", reason = "go through the Disk trait in aegis-env (DET-4)" },
+    { path = "std::fs::read_to_string", reason = "go through the Disk trait in aegis-env (DET-4)" },
+    { path = "std::fs::read_dir", reason = "go through the Disk trait in aegis-env (DET-4)" },
+    { path = "std::fs::write", reason = "go through the Disk trait in aegis-env (DET-4)" },
+    { path = "std::fs::rename", reason = "go through the Disk trait in aegis-env (DET-4)" },
+    { path = "std::fs::remove_file", reason = "go through the Disk trait in aegis-env (DET-4)" },
+    { path = "std::fs::create_dir_all", reason = "go through the Disk trait in aegis-env (DET-4)" },
+]
