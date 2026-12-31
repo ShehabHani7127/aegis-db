@@ -23,6 +23,11 @@ version = "0.1.0"
 [[package]]
 name = "aegis-mvcc"
 version = "0.1.0"
+dependencies = [
+ "aegis-env",
+ "aegis-sim",
+ "aegis-storage",
+]
 
 [[package]]
 name = "aegis-raft"
@@ -33,6 +38,7 @@ name = "aegis-server"
 version = "0.1.0"
 dependencies = [
  "aegis-env",
+ "aegis-mvcc",
  "aegis-storage",
  "toml",
 ]

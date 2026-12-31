@@ -8,8 +8,8 @@ use crate::entry::Entry;
 use crate::merge::Merge;
 use crate::options::LEVELS;
 use crate::table::{Table, TableBuilder, TableMeta};
-use crate::view::{Levels, level_sources};
-use crate::{Options, Result};
+use crate::view::{Levels, ReadView, level_sources};
+use crate::{Options, Result, Verdict};
 
 /// Tables to be merged and written to the level below.
 #[derive(Debug)]
@@ -19,6 +19,27 @@ pub(crate) struct Job<F> {
     upper: Vec<Arc<Table<F>>>,
     /// The tables of the next level that overlap with them.
     lower: Vec<Arc<Table<F>>>,
+}
+
+/// What a [`Job`] produced.
+#[derive(Debug)]
+pub(crate) struct Output {
+    pub(crate) tables: Vec<TableMeta>,
+    pub(crate) dropped_tombstones: u64,
+    pub(crate) filtered_entries: u64,
+}
+
+/// Whether compaction has fallen so far behind that writes have to wait for it. If so,
+/// [`pick`] finds something to do.
+pub(crate) fn is_overdue<F>(levels: &Levels<F>, options: &Options) -> bool {
+    // Looking at level 0 is not enough. Its tables would all go to level 1, which would then
+    // grow forever and be rewritten as a whole each time.
+    let far_too_large = |level: usize| size(&levels[level]) / 2 > options.level_limit(level);
+    levels[0].len() >= options.level0_stall_files || (1..LEVELS - 1).any(far_too_large)
+}
+
+fn size<F>(tables: &[Arc<Table<F>>]) -> u64 {
+    tables.iter().map(|table| table.meta.size).sum()
 }
 
 /// Finds something to compact.
@@ -34,8 +55,7 @@ pub(crate) fn pick<F: DiskFile>(
         if *level == 0 {
             return levels[0].len() >= options.level0_compaction_files;
         }
-        let size: u64 = levels[*level].iter().map(|table| table.meta.size).sum();
-        size > options.level_limit(*level)
+        size(&levels[*level]) > options.level_limit(*level)
     };
     // The last level has nowhere to go.
     let level = (0..LEVELS - 1).find(too_large)?;
@@ -64,32 +84,56 @@ pub(crate) fn pick<F: DiskFile>(
 }
 
 impl<F: DiskFile> Job<F> {
-    /// Merges the tables into new ones, which are not yet part of the database.
-    ///
-    /// Returns the new tables and the number of tombstones that were dropped.
+    /// Merges the tables into new ones, which are not yet part of the database. `view` is
+    /// the current state of the database.
     pub(crate) fn run<D: Disk<File = F>>(
         &self,
         disk: &D,
-        options: &Options,
-        levels: &Levels<F>,
+        view: &ReadView<F>,
         next_id: &mut u64,
-    ) -> Result<(Vec<TableMeta>, u64)> {
+    ) -> Result<Output> {
         let mut sources = level_sources(self.level, self.upper.clone(), &[]);
         sources.extend(level_sources(self.level + 1, self.lower.clone(), &[]));
+        let inputs: Vec<_> = self.upper.iter().chain(&self.lower).collect();
 
-        let deeper = &levels[self.level + 2..];
-        let mut dropped = 0;
-        let live = Merge::new(sources)?.filter(|entry| {
+        let options = &*view.options;
+        let deeper = &view.levels[self.level + 2..];
+        let mut filter = options.compaction_filter.as_ref().map(|f| f.start());
+        let (mut dropped_tombstones, mut filtered_entries) = (0, 0);
+
+        let mut process = |mut entry: Entry| -> Result<Option<Entry>> {
+            let was_tombstone = entry.value.is_none();
+            if let (Some(filter), Some(value)) = (&mut filter, &entry.value) {
+                let remove = match filter(&entry.key, value) {
+                    Verdict::Keep => false,
+                    Verdict::Drop => true,
+                    Verdict::DropUnlessFollowed { end } => {
+                        !view.may_contain_outside(&inputs, &entry.key, &end)?
+                    }
+                };
+                if remove {
+                    // An older entry for this key may exist further down. Turning this one
+                    // into a tombstone keeps that one hidden.
+                    entry.value = None;
+                    filtered_entries += 1;
+                }
+            }
             // A tombstone has done its job once nothing below can hold an older value.
             // Dropping it any earlier would bring that value back.
-            let done = entry
-                .as_ref()
-                .is_ok_and(|entry| entry.value.is_none() && !may_contain(deeper, &entry.key));
-            dropped += u64::from(done);
-            !done
-        });
+            if entry.value.is_none() && !may_contain(deeper, &entry.key) {
+                dropped_tombstones += u64::from(was_tombstone);
+                return Ok(None);
+            }
+            Ok(Some(entry))
+        };
+        let live =
+            Merge::new(sources)?.filter_map(|entry| entry.and_then(&mut process).transpose());
         let tables = write_tables(disk, options, live, options.table_bytes, next_id)?;
-        Ok((tables, dropped))
+        Ok(Output {
+            tables,
+            dropped_tombstones,
+            filtered_entries,
+        })
     }
 
     /// Returns the levels with the inputs replaced by the outputs.

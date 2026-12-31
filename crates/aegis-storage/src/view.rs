@@ -82,19 +82,61 @@ impl<F: DiskFile> ReadView<F> {
     /// Iterates over the keys in `start..end` and their values, in order. No end means
     /// no upper limit.
     pub fn scan(&self, start: &[u8], end: Option<&[u8]>) -> Result<Scan> {
+        self.scan_tables(start, end, |_| true)
+    }
+
+    /// Like [`scan`](Self::scan), but uses the Bloom filters to skip tables.
+    ///
+    /// Every key in `start..end` must have the same [filter prefix](crate::FilterPrefix) as
+    /// `start`. Otherwise keys may be missing from the result.
+    pub fn scan_prefix(&self, start: &[u8], end: &[u8]) -> Result<Scan> {
+        let hash = self.options.filter_hash(start);
+        self.scan_tables(start, Some(end), |table| table.may_contain(hash))
+    }
+
+    fn scan_tables(
+        &self,
+        start: &[u8],
+        end: Option<&[u8]>,
+        wanted: impl Fn(&Table<F>) -> bool,
+    ) -> Result<Scan> {
         let mut sources: Vec<EntryIter> = vec![Box::new(self.active.iter(start, self.seq))];
         if let Some(sealed) = &self.sealed {
             sources.push(Box::new(sealed.iter(start, self.seq)));
         }
         for (level, tables) in self.levels.iter().enumerate() {
-            let overlapping = tables.iter().filter(|table| table.overlaps(start, end));
-            let tables = overlapping.map(Arc::clone).collect();
+            let tables = tables
+                .iter()
+                .filter(|table| table.overlaps(start, end) && wanted(table))
+                .map(Arc::clone)
+                .collect();
             sources.extend(level_sources(level, tables, start));
         }
         Ok(Scan {
             entries: Merge::new(sources)?,
             end: end.map(<[u8]>::to_vec),
         })
+    }
+}
+
+impl<F: DiskFile> ReadView<F> {
+    /// Whether there may be a key in `start..end` outside of the given tables. Unlike the
+    /// other methods, this one also considers writes that are newer than the view.
+    pub(crate) fn may_contain_outside(
+        &self,
+        excluded: &[&Arc<Table<F>>],
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<bool> {
+        for memtable in [Some(&self.active), self.sealed.as_ref()] {
+            let first = memtable.and_then(|memtable| memtable.iter(start, u64::MAX).next());
+            if first.transpose()?.is_some_and(|entry| *entry.key < *end) {
+                return Ok(true);
+            }
+        }
+        let is_excluded = |table| excluded.iter().any(|other| Arc::ptr_eq(other, table));
+        let mut tables = self.levels.iter().flatten();
+        Ok(tables.any(|table| table.overlaps(start, Some(end)) && !is_excluded(table)))
     }
 }
 

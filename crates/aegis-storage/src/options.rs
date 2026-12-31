@@ -1,6 +1,8 @@
+use std::sync::Arc;
+
 use aegis_env::hash64;
 
-use crate::{Error, Result};
+use crate::{CompactionFilter, Error, Result};
 
 /// The number of levels. The last one has no size limit.
 pub(crate) const LEVELS: usize = 7;
@@ -21,7 +23,8 @@ pub struct Options {
     pub level0_compaction_files: usize,
     /// Writes wait for compaction when level 0 has this many files.
     pub level0_stall_files: usize,
-    /// Size limit of level 1.
+    /// Size limit of level 1. Writes wait for compaction when a level is twice as large as it
+    /// should be.
     pub level1_bytes: u64,
     /// How much larger the limit of each further level is.
     pub level_multiplier: u64,
@@ -29,6 +32,9 @@ pub struct Options {
     pub bloom_bits_per_key: usize,
     /// The part of a key that Bloom filters are built from.
     pub filter_prefix: FilterPrefix,
+    /// Removes entries during compaction. Without one, only overwritten and deleted entries
+    /// go.
+    pub compaction_filter: Option<Arc<dyn CompactionFilter>>,
 }
 
 /// Selects the part of a key that Bloom filters are built from.
@@ -65,6 +71,7 @@ impl Default for Options {
             level_multiplier: 10,
             bloom_bits_per_key: 10,
             filter_prefix: FilterPrefix::WHOLE_KEY,
+            compaction_filter: None,
         }
     }
 }

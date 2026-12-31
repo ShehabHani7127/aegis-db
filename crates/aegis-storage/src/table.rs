@@ -208,7 +208,7 @@ impl<F: DiskFile> Table<F> {
 
     /// Returns the entry for a key. `hash` is its filter hash.
     pub(crate) fn get(&self, key: &[u8], hash: u64) -> Result<Option<Entry>> {
-        if key < self.meta.smallest.as_slice() || !self.filter.may_contain(hash) {
+        if key < self.meta.smallest.as_slice() || !self.may_contain(hash) {
             return Ok(None);
         }
         let Some(block) = self.index.get(self.block_for(key)) else {
@@ -221,6 +221,11 @@ impl<F: DiskFile> Table<F> {
         }
         let entry = self.entry(&block, position)?;
         Ok((entry.key == key).then_some(entry))
+    }
+
+    /// Whether the table may have a key with this filter hash.
+    pub(crate) fn may_contain(&self, hash: u64) -> bool {
+        self.filter.may_contain(hash)
     }
 
     /// Iterates over the entries from `start` on.

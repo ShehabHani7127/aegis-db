@@ -1,5 +1,6 @@
 //! The disk, as the storage engine sees it.
 
+use std::fmt;
 use std::io;
 
 /// One flat directory of append-only files.
@@ -33,7 +34,7 @@ pub trait Disk: Send + Sync {
 }
 
 /// An open file that can be read anywhere, but written only at the end.
-pub trait DiskFile: Send + Sync + 'static {
+pub trait DiskFile: fmt::Debug + Send + Sync + 'static {
     /// Adds bytes to the end of the file. They are not durable until [`sync`](Self::sync).
     fn append(&mut self, bytes: &[u8]) -> io::Result<()>;
 

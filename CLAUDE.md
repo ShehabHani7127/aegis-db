@@ -9,17 +9,21 @@ project of a first-year CS student who must be able to defend every part in inte
 
 - **M0 (design and workspace): done.** The user approved the design decisions in section 14 of
   `DESIGN.md`.
-- **M1 (storage engine): done, awaiting the user's review.** `aegis-storage` is complete.
-  `aegis-env` has the disk traits, the PRNG and the stable hash, `aegis-sim` has the simulated
-  disk, `aegis-server` has the real one.
-- **Next: M2, MVCC and transactions** (`aegis-mvcc`). Do not start it without a go-ahead.
+- **M1 (storage engine): done and approved.** `aegis-storage`, plus the disk traits, the PRNG and
+  the stable hash in `aegis-env`, the simulated disk in `aegis-sim`, the real one in
+  `aegis-server`.
+- **M2 (MVCC and transactions): done, awaiting the user's review.** `aegis-mvcc` has `Database` for
+  one node, and `Snapshot` and `LockTable` for the shards of M5. `aegis-sim` has
+  `check_serial_order`, the checker for transactions.
+- **Next: M3, the deterministic simulator** (`aegis-sim`): clock, network, and the linearizability
+  checker. Do not start it without a go-ahead.
 
-Useful to know for M2:
+Useful to know later:
 
-- `Options::filter_prefix` exists for MVCC: the filters must be built without the timestamp.
-- `ReadView::scan` does not use the Bloom filters. "The newest version at or before T" needs a
-  scan that skips tables by prefix, so M2 has to add one.
-- Garbage collection of old versions needs a hook in compaction (section 5.6). There is none yet.
+- M5: `crates/aegis-mvcc/tests/prepared.rs` is a small model of a shard with overlapping commits.
+- M5: garbage collection relies on `TX-3`. Installing a shard snapshot writes old versions after
+  new ones, so it must not run at the same time (DESIGN.md section 5.6).
+- M5: `Watermark` in `garbage.rs` knows only one shard so far.
 
 ## How to work
 
@@ -77,4 +81,5 @@ the name in the test that checks it.
 - Random tests take a seed from a fixed range, and print it when they fail. A test with faults
   counts what happened and fails if it was too gentle (see `Coverage` in
   `crates/aegis-storage/tests/crash.rs`).
-- Before trusting a new test, plant the bug it should catch and watch it fail.
+- Before trusting a new test, plant the bug it should catch and watch it fail. Check that the test
+  you *expected* to fail is the one that did.

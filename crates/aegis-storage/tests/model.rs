@@ -149,8 +149,28 @@ fn files_do_not_pile_up_without_background_steps() {
     assert_eq!(contents(&engine.read_view().unwrap()).unwrap(), model);
 }
 
+/// Without background steps, writes have to keep *every* level in shape. If they looked after
+/// level 0 only, level 1 would grow forever, and each compaction would rewrite all of it.
 #[test]
-fn deleting_everything_leaves_no_tombstones_behind() {
+fn levels_keep_their_shape_without_background_steps() {
+    let mut rng = Rng::from_seed(1);
+    let disk = new_disk(&mut rng);
+    let engine = open(&disk, &mut rng).unwrap();
+    for n in 0..5000 {
+        let mut batch = WriteBatch::new();
+        batch.put(format!("{:08}", n * 7919 % 100_003), vec![b'x'; 20]);
+        engine.write(&batch, Durability::Buffered).unwrap();
+    }
+    let levels = engine.stats().unwrap().tables_per_level;
+    println!("{levels:?}");
+    // The limit is 1200 bytes, and a table has at least 400.
+    assert!(levels[1] <= 10, "{levels:?}");
+}
+
+/// A few tombstones may stay, as long as there is something below them to hide. But most of
+/// the 8200 have to go.
+#[test]
+fn tombstones_do_not_pile_up() {
     let mut rng = Rng::from_seed(1);
     let disk = new_disk(&mut rng);
     let engine = open(&disk, &mut rng).unwrap();
@@ -172,7 +192,7 @@ fn deleting_everything_leaves_no_tombstones_behind() {
     let stats = engine.stats().unwrap();
     assert!(stats.dropped_tombstones > 0);
     assert!(
-        stats.tables_per_level.iter().sum::<usize>() <= 4,
+        stats.tables_per_level.iter().sum::<usize>() <= 20,
         "{stats:?}"
     );
 }

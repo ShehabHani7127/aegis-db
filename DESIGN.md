@@ -2,8 +2,8 @@
 
 This document says what AegisDB is, how each part works, and why it is built that way.
 It was written in milestone M0, before any database code. When an implementation shows
-that something here is wrong, the document changes in the same commit as the code. Section 4
-describes the storage engine as built in M1. The later sections are still plans.
+that something here is wrong, the document changes in the same commit as the code. Sections
+4 and 5 describe what was built in M1 and M2. The later sections are still plans.
 
 Rules that the code must never break have short names, such as `ST-1` or `TP-3`. Tests
 refer to them by name, so you can go from a failing test to the reason behind it.
@@ -251,6 +251,7 @@ impl Engine {
 impl ReadView {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>>;
     fn scan(&self, start: &[u8], end: Option<&[u8]>) -> Result<Scan>;
+    fn scan_prefix(&self, start: &[u8], end: &[u8]) -> Result<Scan>;  // uses the Bloom filters
 }
 ```
 
@@ -468,10 +469,18 @@ engine picks one file (all of them, for level 0), merges it with the overlapping
 the next level, and writes new files there. Within a level it picks files round-robin by key
 range, so that every range gets its turn.
 
+If compaction falls behind, writes have to wait for it: when level 0 has 12 files, or when a
+deeper level is more than twice as large as it should be. The second condition was missing in M1.
+Without it, a database whose driver never ran a background step pushed everything into level 1,
+which grew without limit and was rewritten as a whole each time.
+
 A compaction may drop an entry only if:
 
 - the compaction has seen a newer entry for the same key, or
-- the entry is a tombstone, and no deeper level can contain the key.
+- the entry is a tombstone, and no deeper level can contain the key, or
+- the **compaction filter** says so. This is a hook for the layer above, which uses it to collect
+  old versions (section 5.6). A filtered entry is treated like a tombstone from then on, so the
+  second rule still decides when it may really disappear.
 
 Many engines also have to ask whether an open snapshot still needs the old entry. Here a read
 view holds on to the old *files*, so compaction can ignore views completely. The price is that a
@@ -489,7 +498,7 @@ value survives further down, and deleted data comes back.
 | `ST-3` | What survives is a prefix. If batch `n` survived, so did every batch before it |
 | `ST-4` | A WAL segment is fully fsynced before the next segment accepts a record |
 | `ST-5` | Files are deleted only after a durable manifest stops mentioning them |
-| `ST-6` | Compaction never changes the result of a read |
+| `ST-6` | Compaction never changes the result of a read, except for entries that the filter removed |
 | `ST-7` | Corrupted bytes are reported as an error, never returned as data |
 
 `ST-3` matters beyond this section. The Raft layer writes applied data *without* an fsync, and
@@ -505,12 +514,22 @@ MVCC (multi-version concurrency control) never overwrites a value. Each commit w
 version tagged with its commit timestamp. The engine key is:
 
 ```text
-escape(user_key)  ++  big_endian(u64::MAX - timestamp)
+01  ++  shard (u32, big-endian)  ++  escape(user_key)  ++  big_endian(u64::MAX - timestamp)
 ```
 
+- `01` marks a version, and the shard is always 0 until M5. Section 7.2 lists the other kinds.
 - The timestamp is inverted so that newer versions sort first.
 - `escape` replaces each `00` byte with `00 FF` and ends the key with `00 01`. Without this,
   the timestamp bytes of key `a` could sort among the versions of key `ab`.
+
+The stored value is `01` followed by the user's value, or a single `00` for a delete marker.
+
+To read a key at timestamp `T`, the engine looks for the first engine key at or after the one for
+`T`. Every level may hold versions of the same key, so all of them have to be asked, but the
+Bloom filters skip most tables. They are built from the engine key *without* the timestamp.
+
+Every commit also stores its own timestamp under a fixed name, in the same batch. After a restart
+the counter goes on from there, so no two commits ever get the same timestamp.
 
 ### 5.2 Life of a transaction
 
@@ -535,6 +554,10 @@ Snapshot isolation allows **write skew**. Two doctors are on call, and at least 
 stay. Each checks that the other is on call, and each signs off. They wrote *different*
 rows, so there is no write conflict, and now nobody is on call. Read validation catches
 this: whichever doctor commits second has read a row that has since changed.
+
+Two details keep the number of needless aborts down. Reading a key that the transaction itself has
+written is not a read in this sense. And a scan that stops after `limit` keys depends only on the
+range up to the last key it returned.
 
 Recording ranges, not only keys, is what prevents **phantoms**. If I scanned "all accounts
 of Alice" and someone adds one, the new key was not in my list of keys, but it is inside my
@@ -571,7 +594,7 @@ The last row decides it. The same check has to work inside two-phase commit in M
 
 ### 5.5 Prepare, commit, abort
 
-`aegis-mvcc` exposes commit as separate steps, because M5 needs them apart:
+`LockTable` in `aegis-mvcc` splits a commit into separate steps, because M5 needs them apart:
 
 - `prepare(txn)` validates, then locks: a **write lock** on each key written and a **read
   lock** on each key or range read. It answers yes or no and never waits for another
@@ -580,15 +603,41 @@ The last row decides it. The same check has to work inside two-phase commit in M
 - `abort(txn)` releases the locks.
 
 A write lock conflicts with any lock on the same key. Read locks do not conflict with each
-other. On a single node, commit runs all the steps under one mutex. Begin takes its
-timestamp under the same mutex, so it can never see a commit half done.
+other.
+
+Validation asks the engine whether a newer version exists. Nothing has to be remembered about
+transactions that have finished, and after a crash the answer is the same as before. The price is
+that a range is read a second time at commit.
+
+**On a single node**, commit runs all the steps under one mutex. Begin takes its timestamp under
+the same mutex, so it can never see a commit half done. Reads do not need the mutex at all.
+
+**When the steps overlap**, as they will in M5, three more rules are needed. A reader has to wait
+for a write lock of a transaction that began before it, reads have to be locked as well as
+writes, and `commit_ts` must be chosen after `prepare`. Section 8.3 explains why.
+`tests/prepared.rs` runs overlapping commits, and shows that leaving out any one of these rules
+gives wrong results.
 
 ### 5.6 Garbage collection
 
 Old versions pile up, so each store keeps a **watermark**, a timestamp that only moves
 forward. No transaction with `start_ts` at or below it may read or prepare any more. For each
 key, compaction may then drop every version older than the newest one at or below the
-watermark. The watermark has a second job in section 8.5.
+watermark. On a single node, the watermark is always just below the oldest open transaction. In a
+cluster it will follow the time instead, and it gets a second job in section 8.5.
+
+**Delete markers need care.** If the newest version at or below the watermark is a delete marker,
+it can go as well, because "deleted" and "never existed" look the same. But only if no older
+version is left anywhere, or that one would come back to life. It is tempting to apply the rule
+for tombstones and look only in *deeper* levels. That is wrong here. The versions of a key are
+different engine keys, so compaction may put them into neighbouring tables of the same level, and
+then move only the table with the marker further down. The older version is now *above* it.
+
+So the filter answers "drop it, unless the database may contain a key in this range", and the
+engine checks every table outside the compaction, on all levels, and the MemTables too.
+
+This relies on `TX-3`: nobody writes an older version after a newer one. A shard that installs a
+snapshot in M5 breaks that rule, and will have to keep garbage collection away until it is done.
 
 ### 5.7 Transaction invariants
 
@@ -1017,7 +1066,7 @@ order. Checking a claimed order is easy:
 2. Every read must match the replay.
 3. If one transaction finished before another started, it must come first in the order.
 
-This takes `O(n log n)` time. It is also a sound proof: if all three steps succeed, a legal
+`check_serial_order` in `aegis-sim` does this. M2 already uses it. It takes `O(n log n)` time. It is also a sound proof: if all three steps succeed, a legal
 serial order exists, because we are holding one. A bug in the timestamps cannot fool it. It
 would only make the check fail.
 
@@ -1117,7 +1166,7 @@ only, because an open port that can kill the database should not be reachable fr
 |---|---|
 | M0 Design | Workspace builds. The architecture test passes on Linux, macOS and Windows |
 | M1 Storage | `tests/crash.rs`: random workloads, a crash at **every** disk operation in turn, more crashes during recovery, comparison with a model. The same test must fail when fsyncs are left out. `tests/model.rs`: views stay correct during compaction. `tests/corruption.rs`: a bit flip in every byte of every file. Together they check `ST-1` to `ST-7` |
-| M2 MVCC | One test per anomaly in section 5.3, including one that shows write skew *does* happen under snapshot isolation. Random interleavings go through the check of section 9.5 |
+| M2 MVCC | `tests/anomalies.rs`: one test per anomaly in section 5.3, including that write skew and phantoms *do* happen under snapshot isolation. `tests/interleavings.rs`: random interleavings with compaction and crashes. A model predicts every read and the outcome of every commit, and the history goes through the check of section 9.5, which must reject histories under snapshot isolation. `tests/prepared.rs`: overlapping commits, with rules left out on purpose. Together they check `TX-1` to `TX-5` |
 | M3 Simulator | Same seed, same bytes, on three operating systems. The checker rejects known bad histories |
 | M4 Raft | At least 1,000 seeds with faults, no violation and no unknown. All planted Raft bugs are caught |
 | M5 Cluster | At least 500 seeds of cross-shard transfers with the total conserved. All planted 2PC bugs are caught |
@@ -1144,6 +1193,11 @@ These are accepted from the start and will be repeated in `REPORT.md`:
 - **No block cache.** Every read of an SSTable goes to the operating system and checks a CRC.
 - **Windows cannot fsync a directory**, so there a new file name may be lost in a power cut
   shortly after it was created.
+- **Commits on a single node run one at a time**, including their fsync, and a transaction cannot
+  begin during that time. In a cluster the Raft log takes over this role.
+- **Old versions go only when a compaction comes by.** Versions that sank to a deep level while an
+  old transaction was open stay there until enough new data has been written. Until then, scans
+  have to step over them.
 - **The timestamp oracle is a bottleneck** and adds a round trip to every transaction.
 - **Commits take three rounds of consensus**, even on one shard (section 8.2).
 - **High contention causes aborts.** Conflicting transactions abort and retry instead of
@@ -1171,6 +1225,8 @@ These are accepted from the start and will be repeated in `REPORT.md`:
 | Rewrite the whole manifest | Log of edits, as in LevelDB | Far simpler, and cheap with a few hundred files |
 | No compression, no shared key prefixes | Both, as in RocksDB | Simpler format. Costs disk space, which can be measured later |
 | Read validation at commit | Cahill's SSI | Works per shard, so it fits two-phase commit |
+| Validate against the stored versions | Keep recent commits in memory | Nothing to rebuild after a crash, and every replica gives the same answer. Ranges are read twice |
+| Collect old versions during compaction | A separate clean-up job | Compaction reads and writes the data anyway |
 | Abort on a lock conflict | Wait, and detect deadlocks | Deadlock cannot happen, at the price of more retries |
 | Central timestamp oracle | Hybrid logical clocks | Safety never depends on clocks |
 | Decision record in a Raft group | Coordinator's local log | A dead coordinator cannot block a transaction |

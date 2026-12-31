@@ -12,6 +12,7 @@ publish = false
 # Every version is declared once, here. A crate opts in with `name.workspace = true`.
 [workspace.dependencies]
 aegis-env = { path = "crates/aegis-env" }
+aegis-mvcc = { path = "crates/aegis-mvcc" }
 aegis-server = { path = "crates/aegis-server" }
 aegis-sim = { path = "crates/aegis-sim" }
 aegis-storage = { path = "crates/aegis-storage" }

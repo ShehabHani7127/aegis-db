@@ -11,9 +11,11 @@
 //! See `DESIGN.md` section 9 for the architecture, fault model and determinism rules
 //! (`DET-*`).
 //!
-//! **Status:** the simulated disk exists since M1, where the storage engine needs it for
-//! crash tests. Everything else is milestone M3.
+//! **Status:** the simulated disk exists since M1, and the [checker for
+//! transactions](check_serial_order) since M2. Everything else is milestone M3.
 
 mod disk;
+mod serial;
 
 pub use disk::{SimDisk, SimFile, SyncTarget};
+pub use serial::{Operation, Transaction, check_serial_order};

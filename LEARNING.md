@@ -188,8 +188,9 @@ in the first crash, but in the second.
 `tests/crash.rs` runs a random workload on a simulated disk. It counts the disk operations, then
 runs the same workload again and again and crashes at operation 0, 1, 2, and so on. After every
 crash, the contents must equal the state after the first *n* batches, for some *n* that includes
-everything acknowledged as synced. Then it crashes again, often during recovery. One run of the
-tests goes through 36,570 crashes, 12,096 of them during recovery, in a few seconds.
+everything acknowledged as synced. Then it crashes again, often during recovery. At the end of M1,
+one run of the tests went through 36,570 crashes, 12,096 of them during recovery, in a few
+seconds.
 
 But a test that passes might just be blind. So we tested the tests, in two ways:
 
@@ -222,3 +223,126 @@ deleted files it no longer needed, and the disk would slowly fill up.
 4. A Bloom filter says "maybe". What does it cost if it is wrong, and why can it never be wrong in
    the other direction? How large is the error with 10 bits per key? [4.5]
 5. `fsync` returns an error. Why is "try again" the wrong answer? [4.7]
+
+---
+
+## M2: MVCC and transactions
+
+### What was built
+
+Transactions: a group of reads and writes that behaves as if nobody else were using the database.
+You can now write `begin`, `get`, `scan`, `put`, `delete`, `commit` and `abort`, from many threads
+at once. The code is in `crates/aegis-mvcc`.
+
+**The main idea is to never overwrite anything.** MVCC stands for *multi-version concurrency
+control*. Every commit gets a number, its **timestamp**, and writes new versions next to the old
+ones:
+
+| Key | Version 12 | Version 7 | Version 3 |
+|---|---|---|---|
+| `alice` | 80 | | 100 |
+| `bob` | | *deleted* | 50 |
+
+A transaction that began at time 9 reads the newest version up to 9. So it sees Alice with 100 and
+no Bob, however many commits happen in the meantime. That is its **snapshot**. Readers never block
+writers, and writers never block readers.
+
+A timestamp has nothing to do with a clock. It is a counter: 1, 2, 3.
+
+A good order for reading the code: `key.rs`, `snapshot.rs`, `read_set.rs`, `locks.rs`,
+`database.rs`, `garbage.rs`. Then `tests/anomalies.rs`, which reads like a list of stories.
+
+### Why snapshots alone are not enough
+
+Two doctors are on call, and at least one has to stay. Both open the app at the same moment. Each
+sees that the other is there, and each signs off. Now nobody is on call.
+
+No write was lost, because they changed *different* rows. Each transaction was fine on its own, but
+the two together were not. This is called **write skew**, and databases that offer only snapshot
+isolation allow it.
+
+Our fix is one question at commit: **has anything that I read changed since I began?** If so, the
+transaction aborts and has to try again. If not, then doing all the reads *now* would give the same
+results. So the whole transaction might as well have happened at this one instant. When every
+transaction happens at an instant, they run one after the other, and that is what *serializable*
+means.
+
+There is a trap. "What I read" includes what was *not* there. If you check that a room has no
+booking and then book it, somebody else's new booking is a key you have never seen. That is a
+**phantom**. So we do not only remember keys, but also the ranges that were searched.
+
+### The trap in garbage collection
+
+Old versions have to go at some point. A version can go when no open transaction can still see it.
+Compaction rewrites the files anyway, so it leaves those versions out.
+
+Delete markers are the hard part. When Bob's deletion is old enough, the marker can go as well, but
+only if no older version of Bob is left. Otherwise that one becomes visible, and Bob is back from
+the dead.
+
+In M1 we had the same problem with tombstones, and the rule was "look in the deeper levels". The
+obvious thing is to use that rule again. **It is wrong here:**
+
+1. In the storage engine, `bob@7` and `bob@3` are two *different* keys that happen to be neighbours.
+2. So compaction may put them into two neighbouring files on the same level.
+3. Later it moves only the first file down a level. The marker `bob@7` is now *below* `bob@3`.
+4. Is there anything deeper than the marker? No. So the marker is dropped, and `bob@3` is visible.
+
+We noticed this before writing the code, and check every file that is not part of the compaction.
+Then we planted the wrong rule to be sure. The very first seed found it.
+
+The lesson: a rule comes with assumptions. "Older data is deeper" was true for one key in M1. It
+stopped being true when a layer above gave the keys a new meaning.
+
+### The hardest bug: a test that could not see
+
+We planted 27 bugs in the new code, and the tests caught every one. That looked perfect. But for one
+of them, the *wrong* test had failed. The test written for exactly that bug had passed.
+
+It turned out that this test never had data below level 1, so there was nothing that could have come
+back to life. And the reason was a real flaw in the storage engine from M1. If nobody called the
+background step, writes only looked after level 0. Everything was pushed into level 1, which grew
+forever, and every compaction rewrote all of it:
+
+| Number of files in each level after 5,000 writes | L0 | L1 | L2 | L3 | L4 | L5 | L6 |
+|---|---|---|---|---|---|---|---|
+| Before | 2 | 552 | 0 | 0 | 0 | 0 | 0 |
+| After | 2 | 1 | 3 | 7 | 15 | 60 | 466 |
+
+No data was ever wrong, so no test had complained. It would just have become slower and slower.
+
+The lesson: "a test failed" is not enough. Ask whether it failed **for the reason you expected**. A
+surprise means that you have not understood something yet.
+
+### How do we know that it works?
+
+- `tests/anomalies.rs` has one short story per anomaly. For write skew and phantoms, it also shows
+  that they *do* happen under snapshot isolation. That proves the story really contains the problem.
+- `tests/interleavings.rs` runs up to five transactions at once in a random order, with compaction
+  and crashes in between. A simple model predicts every single read, and also whether each commit
+  must succeed or abort. One run has 16,406 commits, 5,391 conflicts and 600 crashes. In the end, a
+  checker replays all transactions one after the other and compares what they saw.
+- The checker is tested too: it gets 50 histories from snapshot isolation, and rejects all 50.
+- `tests/prepared.rs` looks ahead to M5, where many commits overlap. It also leaves out each of the
+  three locking rules in turn, and each time the result is wrong by the second seed.
+
+### Words worth knowing
+
+| Word | Meaning |
+|---|---|
+| Isolation level | How much transactions may notice of each other |
+| Optimistic concurrency control | Do the work first, check for conflicts at the end. Good when conflicts are rare |
+| Watermark | A timestamp below which nobody reads any more, so old versions can go |
+| Read set | Everything a transaction has read, including empty ranges |
+
+### Interview questions
+
+1. Two transactions read the same counter and both add 1. Show step by step what happens in AegisDB.
+   Would snapshot isolation be enough here? [5.3]
+2. Explain write skew with an example of your own. Why does checking for write conflicts not
+   catch it? [5.3]
+3. Why is the transaction serializable if nothing that it read has changed before it commits? Why do
+   read-only transactions not need the check? [5.3]
+4. The timestamp in the key is inverted, and zero bytes are escaped. What would go wrong without
+   each of these? [5.1]
+5. When may a delete marker be removed? Why is it not enough to look in the deeper levels? [5.6]

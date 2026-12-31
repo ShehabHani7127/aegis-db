@@ -31,6 +31,8 @@ pub struct Stats {
     pub compactions: u64,
     /// Tombstones that compaction could drop for good.
     pub dropped_tombstones: u64,
+    /// Entries that the [compaction filter](crate::CompactionFilter) removed.
+    pub filtered_entries: u64,
     /// Files deleted because they were no longer needed.
     pub deleted_tables: u64,
     /// The number of tables in each level.
@@ -241,7 +243,7 @@ impl<D: Disk> Engine<D> {
         // There is room for one sealed table only, so the last one has to go first. If
         // compaction has fallen behind as well, let it catch up before adding more work.
         self.flush_sealed(background)?;
-        while self.current.read()?.levels[0].len() >= self.options.level0_stall_files {
+        while compaction::is_overdue(&self.current.read()?.levels, &self.options) {
             self.compact(background)?;
         }
         self.delete_obsolete(background)?;
@@ -288,18 +290,21 @@ impl<D: Disk> Engine<D> {
     }
 
     fn compact(&self, background: &mut Background<D::File>) -> Result<bool> {
-        let levels = Arc::clone(&self.current.read()?.levels);
-        let Some(job) = compaction::pick(&levels, &self.options, &mut background.cursors) else {
+        let view = self.current.read()?.clone();
+        let levels = &view.levels;
+        let Some(job) = compaction::pick(levels, &self.options, &mut background.cursors) else {
             return Ok(false);
         };
         let next_id = &mut background.next_table_id;
-        let (metas, dropped) = job.run(&self.disk, &self.options, &levels, next_id)?;
-        let outputs = metas.into_iter().map(|meta| Table::open(&self.disk, meta));
-        let new_levels = job.apply(&levels, outputs.collect::<Result<_>>()?);
+        let output = job.run(&self.disk, &view, next_id)?;
+        let tables = output.tables.into_iter();
+        let tables = tables.map(|meta| Table::open(&self.disk, meta));
+        let new_levels = job.apply(levels, tables.collect::<Result<_>>()?);
         self.install(background, new_levels, false)?;
         background.obsolete.extend(job.into_inputs());
         background.stats.compactions += 1;
-        background.stats.dropped_tombstones += dropped;
+        background.stats.dropped_tombstones += output.dropped_tombstones;
+        background.stats.filtered_entries += output.filtered_entries;
         Ok(true)
     }
 

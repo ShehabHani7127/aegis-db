@@ -5,8 +5,8 @@
 A distributed, transactional key-value and SQL database written from scratch in Rust, and
 tested by a deterministic simulator that injects crashes, disk faults and network partitions.
 
-> **Status: the storage engine works (M1).** It is a crash-safe key-value store for a single
-> machine. Transactions, replication and SQL do not exist yet. The table below shows what does.
+> **Status: transactions work on a single machine (M2).** It is a crash-safe key-value store with
+> serializable transactions. Replication and SQL do not exist yet. The table below shows what does.
 
 ## The idea
 
@@ -25,7 +25,7 @@ correct. This approach was made well known by FoundationDB and TigerBeetle.
 |---|---|---|---|
 | M0 | Design and workspace | all | Done |
 | M1 | LSM storage engine | `aegis-storage` | Done |
-| M2 | MVCC and serializable transactions | `aegis-mvcc` | Not started |
+| M2 | MVCC and serializable transactions | `aegis-mvcc` | Done |
 | M3 | Deterministic simulator, linearizability checker | `aegis-sim` | Not started |
 | M4 | Raft consensus | `aegis-raft` | Not started |
 | M5 | Sharding and two-phase commit | `aegis-cluster` | Not started |
@@ -40,12 +40,20 @@ You need [rustup](https://rustup.rs). It installs the pinned Rust version by its
 cargo test
 ```
 
-The most interesting tests are the crash tests of the storage engine. They run random workloads
-on a simulated disk, crash at every single disk operation in turn, and check after recovery that
-no acknowledged write is missing. This prints what they went through:
+Two tests are the most interesting, and both print what they went through.
+
+The crash tests of the storage engine run random workloads on a simulated disk, crash at every
+single disk operation in turn, and check after recovery that no acknowledged write is missing:
 
 ```bash
 cargo test -p aegis-storage --test crash -- --nocapture
+```
+
+The transaction tests run many transactions at once in a random order, with crashes in between.
+They check that the result is the same as if the transactions had run one after the other:
+
+```bash
+cargo test -p aegis-mvcc --test interleavings -- --nocapture serializable
 ```
 
 Micro-benchmarks of the storage engine on your own disk:
