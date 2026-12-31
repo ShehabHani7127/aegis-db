@@ -2,7 +2,8 @@
 
 This document says what AegisDB is, how each part works, and why it is built that way.
 It was written in milestone M0, before any database code. When an implementation shows
-that something here is wrong, the document changes in the same commit as the code.
+that something here is wrong, the document changes in the same commit as the code. Section 4
+describes the storage engine as built in M1. The later sections are still plans.
 
 Rules that the code must never break have short names, such as `ST-1` or `TP-3`. Tests
 refer to them by name, so you can go from a failing test to the reason behind it.
@@ -160,12 +161,12 @@ all become hidden inputs. With sans-I/O there is nothing hidden to replace.
 ### 3.3 The traits
 
 ```rust
-// Sketch, not final code. Each trait is added in the milestone that first uses it.
+// `Disk` is as built in M1. The others are sketches, each to be added when first used.
 
 /// Durable storage. Nothing survives a crash until `sync` returns Ok.
 trait Disk {
     type File: DiskFile;
-    fn create(&self, name: &str) -> Result<Self::File>;
+    fn create(&self, name: &str) -> Result<Self::File>;     // fails if the name is taken
     fn open(&self, name: &str) -> Result<Self::File>;
     fn rename(&self, from: &str, to: &str) -> Result<()>;   // atomic
     fn remove(&self, name: &str) -> Result<()>;
@@ -175,7 +176,7 @@ trait Disk {
 trait DiskFile {
     fn append(&mut self, bytes: &[u8]) -> Result<()>;
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()>;
-    fn len(&self) -> Result<u64>;
+    fn size(&self) -> Result<u64>;
     fn sync(&mut self) -> Result<()>;
 }
 
@@ -242,17 +243,27 @@ A **scan** merges sorted iterators over all of those sources.
 The API is small:
 
 ```rust
-// Sketch, not final code.
-fn write(&self, batch: WriteBatch, durability: Durability) -> Result<()>;  // atomic
-fn get(&self, key: &[u8], view: &ReadView) -> Result<Option<Vec<u8>>>;
-fn scan(&self, range: Range<&[u8]>, view: &ReadView) -> Result<Scan>;
-fn read_view(&self) -> ReadView;                // a frozen, consistent view
-fn run_background_step(&self) -> Result<bool>;  // one flush or compaction, if one is needed
+impl Engine {
+    fn write(&self, batch: &WriteBatch, durability: Durability) -> Result<()>;  // atomic
+    fn read_view(&self) -> Result<ReadView>;        // the database as it is now, frozen
+    fn run_background_step(&self) -> Result<bool>;  // one flush, compaction or clean-up
+}
+impl ReadView {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>>;
+    fn scan(&self, start: &[u8], end: Option<&[u8]>) -> Result<Scan>;
+}
 ```
+
+`Durability::Synced` waits for an fsync. `Durability::Buffered` does not, so a crash may lose
+the write, but only together with everything after it (`ST-3`).
 
 `run_background_step` replaces a background thread. The engine says what work exists and
 the driver decides when it runs. The simulator can therefore crash the machine in the
-middle of a compaction, at a point chosen by the seed.
+middle of a compaction, at a point chosen by the seed. If nobody calls it, writes do the work
+themselves once it cannot wait any longer.
+
+A **read view** keeps the MemTables and files it reads from alive. Compaction can replace
+those files in the meantime, and they are deleted only when the last view is gone.
 
 ### 4.2 Sequence numbers
 
@@ -261,6 +272,9 @@ really the triple `(key, sequence, kind)`, sorted by key ascending and then by s
 *descending*, so the newest entry for a key comes first. `kind` is 1 for a put and 2 for a
 delete. A delete is stored as a marker, a **tombstone**, because older values for the key
 may still sit in files deeper down.
+
+The MemTable keeps every version of a key, because a read view may be older than the newest
+write. An SSTable holds only the newest version it was given, so each key appears in it once.
 
 ### 4.3 WAL segment format
 
@@ -327,7 +341,7 @@ already durable when it was written. Suppose recovery expects sequence `e` next 
 damaged record there. It then searches the rest of the segment for valid records:
 
 - If a later record says `durable_seq >= e`, the damaged record had been fsynced. This is
-  corruption. Recovery stops with an error.
+  corruption. Recovery stops with an error and changes nothing.
 - If none does, there is no evidence that the record was ever durable. It is treated as a
   torn tail, and the log ends there, even if valid records follow. They were written after
   the lost one, so keeping them would leave a hole.
@@ -340,20 +354,26 @@ after its header and its directory entry have been fsynced. If the last segment 
 header and nothing after it, the crash came during creation and the segment is empty. If there
 is data after a damaged header, that is corruption.
 
+The last record of a segment has no successor in the same file. Here the next segment helps.
+Because of `ST-4`, a segment normally starts exactly where the one before it ended. So if a
+segment ends early and the next one does not start at that very point, the missing records were
+fsynced, and this is corruption too. Only after an earlier recovery does the next segment
+start right after a torn tail, and then that is correct.
+
 The full recovery procedure:
 
-1. Read the manifest (section 4.6). It names the live SSTables and the oldest WAL segment
-   still needed.
-2. Check that the WAL segments from there on have no gaps in their numbering.
-3. Replay the segments in order into a MemTable. Any damage in a segment that is not the
-   last one is corruption, because of `ST-4`.
-4. Flush the MemTable to a level 0 file, install a new manifest, and start a fresh segment.
-   Never append to a recovered segment: valid records after the torn point could come back
-   to life in the next recovery.
-5. Delete files that the manifest does not mention.
+1. Read the manifest (section 4.6) and open the SSTables it names. It also names the oldest
+   WAL segment still needed.
+2. Check that no segment from there on is missing, and replay them in order into a MemTable.
+   Each segment must continue at the sequence number that the log has reached so far.
+3. Delete SSTables that the manifest does not mention. A crash left them behind.
+4. Flush the MemTable to a level 0 file and create a fresh segment. Never append to a recovered
+   segment: valid records after the torn point could come back to life in the next recovery.
+5. Install a manifest that names the new file and the new segment. Delete the old segments.
 
-A crash during recovery is harmless. Until step 4 installs the manifest, nothing has
-changed, and the next attempt starts over.
+Steps 1 and 2 only read, so a corrupted database is left exactly as it was found. A crash
+during recovery is harmless: until step 5 installs the manifest, the old one is still valid, and
+the next attempt starts over.
 
 **What this cannot detect.** If the very last fsynced batch rots and nothing was written
 after it, it looks exactly like a torn write. No local log can tell the difference
@@ -373,10 +393,10 @@ Every block is followed by its 4-byte CRC, which is checked on every read from d
 
 - **Data block**, about 4 KiB. Sorted entries, then an array with the `u32` offset of each
   entry, then the `u32` entry count. The offset array allows binary search in the block. An
-  entry is `key_len: u32`, key, `seq: u64`, `kind: u8`, `value_len: u32`, value.
-- **Index block**, with the same offset array at the end. It has one entry per data block, holding that block's
-  last key and sequence number, its `offset: u64` and its `len: u32`. A binary search here
-  finds the only block that can contain a key.
+  entry is `seq: u64`, followed by the operation in the same form as in the WAL.
+- **Index block**, with the same offset array at the end. It has one entry per data block: the
+  block's `offset: u64`, its `len: u32` without the CRC, `key_len: u32` and its last key. A
+  binary search here finds the only block that can contain a key.
 - **Filter block**. A Bloom filter over the keys: `probes: u32`, then the bit array.
 
 **Footer, 64 bytes**
@@ -392,14 +412,16 @@ Every block is followed by its 4-byte CRC, which is checked on every read from d
 | 56 | 8 | `magic`, ASCII `AEGISSST` |
 
 **Bloom filter.** With 10 bits per key and 7 probes, theory gives a false positive rate of
-`(1 - e^(-7/10))^7`, about 0.8%. M1 will measure the real rate and compare. The probes come
-from one 64-bit hash, split into two halves `a` and `b`: probe `i` is `a + i * b`.
+`(1 - e^(-7/10))^7`, about 0.82%. The unit test in `bloom.rs` measures 0.81%. The probes come
+from one 64-bit hash, split into two halves `a` and `b`: probe `i` is bit
+`(a + i * (b | 1)) mod bit_count`.
 
 **The filter has to match how MVCC reads.** MVCC stores `key + timestamp` as the engine key
 and asks for "the newest version at or before time T". A filter over the full engine key is
 useless for that, because the reader does not know the exact timestamp. So the engine takes
 a *prefix function* at start-up and builds the filter over prefixes. MVCC passes one that
-cuts off the timestamp. This is easy to miss, and expensive to fix once files exist.
+cuts off the timestamp. This is easy to miss, and expensive to fix once files exist. The
+manifest records which function was used, and a database cannot be opened with another one.
 
 ### 4.6 Manifest
 
@@ -409,11 +431,28 @@ exist. It is rewritten in full on every change: write `MANIFEST.tmp`, fsync it, 
 `MANIFEST`, fsync the directory. A rename is atomic, so a crash leaves either the old list
 or the new one.
 
+| Size | Field |
+|---:|---|
+| 8 | `magic`, ASCII `AEGISMAN` |
+| 4 | `version` |
+| 4 | `filter_id`, which prefix function the Bloom filters use |
+| 8 | `next_table_id` |
+| 8 | `first_segment`, the oldest WAL segment still needed |
+| 8 | `next_seq`, the first sequence number that is not in an SSTable |
+| 4 | Number of levels. For each level: `table_count: u32`, then its tables |
+| 4 | `crc` of everything before it |
+
+Each table is `id`, `size`, `entry_count`, `min_seq` and `max_seq` as `u64`, then the smallest
+and the largest key, each with a `u32` length in front.
+
 A flush therefore happens in this order, and the order is what makes it safe:
 
 1. Write the SSTable, fsync it, fsync the directory.
 2. Install a manifest that includes the new SSTable and no longer needs the old WAL segment.
 3. Delete the old WAL segment.
+
+A database is new if the directory has no manifest. No write is accepted before the first
+manifest exists, so if there is data but no manifest, it was lost, and opening fails.
 
 ### 4.7 A failed fsync is fatal
 
@@ -431,11 +470,14 @@ range, so that every range gets its turn.
 
 A compaction may drop an entry only if:
 
-- a newer entry for the same key exists, and no live read view still needs the old one, or
-- the entry is a tombstone, no live read view needs what it hides, and no deeper level can
-  contain the key.
+- the compaction has seen a newer entry for the same key, or
+- the entry is a tombstone, and no deeper level can contain the key.
 
-Forgetting the last condition is the classic LSM bug: the tombstone disappears while an old
+Many engines also have to ask whether an open snapshot still needs the old entry. Here a read
+view holds on to the old *files*, so compaction can ignore views completely. The price is that a
+view kept open for a long time also keeps disk space.
+
+Forgetting the condition about deeper levels is the classic LSM bug: the tombstone disappears while an old
 value survives further down, and deleted data comes back.
 
 ### 4.9 Storage invariants
@@ -1074,7 +1116,7 @@ only, because an open port that can kill the database should not be reachable fr
 | Milestone | Evidence that it is done |
 |---|---|
 | M0 Design | Workspace builds. The architecture test passes on Linux, macOS and Windows |
-| M1 Storage | Property test: random operations, a crash at **every** disk operation in turn, recovery, comparison with a model map. Checks `ST-1` to `ST-7` |
+| M1 Storage | `tests/crash.rs`: random workloads, a crash at **every** disk operation in turn, more crashes during recovery, comparison with a model. The same test must fail when fsyncs are left out. `tests/model.rs`: views stay correct during compaction. `tests/corruption.rs`: a bit flip in every byte of every file. Together they check `ST-1` to `ST-7` |
 | M2 MVCC | One test per anomaly in section 5.3, including one that shows write skew *does* happen under snapshot isolation. Random interleavings go through the check of section 9.5 |
 | M3 Simulator | Same seed, same bytes, on three operating systems. The checker rejects known bad histories |
 | M4 Raft | At least 1,000 seeds with faults, no violation and no unknown. All planted Raft bugs are caught |
@@ -1095,6 +1137,13 @@ These are accepted from the start and will be repeated in `REPORT.md`:
   cannot be replaced safely, because it would forget the votes it has cast.
 - **Corruption of the last fsynced batch** looks like a torn write (section 4.4). On that node
   it goes unnoticed. If the same data were lost on a majority, it would be gone.
+- **Every synced write does its own fsync.** Writers wait in line for the log. Sharing one fsync
+  between several waiting writers (group commit) is left for later, if benchmarks show the need.
+- **One background job at a time.** A flush has to wait for a running compaction, and a write
+  has to wait for the flush once the MemTable is full. Such a write is slow.
+- **No block cache.** Every read of an SSTable goes to the operating system and checks a CRC.
+- **Windows cannot fsync a directory**, so there a new file name may be lost in a power cut
+  shortly after it was created.
 - **The timestamp oracle is a bottleneck** and adds a round trip to every transaction.
 - **Commits take three rounds of consensus**, even on one shard (section 8.2).
 - **High contention causes aborts.** Conflicting transactions abort and retry instead of
@@ -1117,6 +1166,8 @@ These are accepted from the start and will be repeated in `REPORT.md`:
 | Extra crate `aegis-env` | Traits in `aegis-sim` or `aegis-storage` | Production code must not depend on its test harness |
 | `BTreeMap` as MemTable | Skip list | One writer per engine, so lock-free inserts gain little, and a fast skip list needs `unsafe` |
 | `durable_seq` in each WAL record | Stop silently at the first bad record | Tells most corruption apart from a torn write |
+| Read views keep files alive | Compaction keeps versions that snapshots need | Compaction does not depend on readers. Costs disk space while a view is open |
+| Seeded tests with our own PRNG | The `proptest` crate | The same seeds drive the workload and the faults, and a run is one number. Failing inputs are not made smaller automatically |
 | Rewrite the whole manifest | Log of edits, as in LevelDB | Far simpler, and cheap with a few hundred files |
 | No compression, no shared key prefixes | Both, as in RocksDB | Simpler format. Costs disk space, which can be measured later |
 | Read validation at commit | Cahill's SSI | Works per shard, so it fits two-phase commit |

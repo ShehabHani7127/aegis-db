@@ -1,0 +1,26 @@
+[package]
+name = "aegis-bench"
+description = "Benchmarks for AegisDB"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+path = "lib.rs"
+bench = false
+
+[[bench]]
+name = "storage"
+path = "storage.rs"
+harness = false
+
+[dev-dependencies]
+aegis-env.workspace = true
+aegis-server.workspace = true
+aegis-storage.workspace = true
+criterion.workspace = true

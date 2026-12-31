@@ -11,3 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+aegis-env.workspace = true
+
+[dev-dependencies]
+aegis-sim.workspace = true

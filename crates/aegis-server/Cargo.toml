@@ -11,6 +11,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+aegis-env.workspace = true
 
 [dev-dependencies]
+aegis-storage.workspace = true
 toml.workspace = true

@@ -5,8 +5,8 @@
 A distributed, transactional key-value and SQL database written from scratch in Rust, and
 tested by a deterministic simulator that injects crashes, disk faults and network partitions.
 
-> **Status: design phase (M0).** The architecture is written down and the workspace is set up.
-> **There is no working database here yet.** The table below shows what exists.
+> **Status: the storage engine works (M1).** It is a crash-safe key-value store for a single
+> machine. Transactions, replication and SQL do not exist yet. The table below shows what does.
 
 ## The idea
 
@@ -24,7 +24,7 @@ correct. This approach was made well known by FoundationDB and TigerBeetle.
 | | Milestone | Crate | Status |
 |---|---|---|---|
 | M0 | Design and workspace | all | Done |
-| M1 | LSM storage engine | `aegis-storage` | Not started |
+| M1 | LSM storage engine | `aegis-storage` | Done |
 | M2 | MVCC and serializable transactions | `aegis-mvcc` | Not started |
 | M3 | Deterministic simulator, linearizability checker | `aegis-sim` | Not started |
 | M4 | Raft consensus | `aegis-raft` | Not started |
@@ -40,8 +40,19 @@ You need [rustup](https://rustup.rs). It installs the pinned Rust version by its
 cargo test
 ```
 
-At this stage the tests check the architecture itself, for example that production code cannot
-depend on the simulator.
+The most interesting tests are the crash tests of the storage engine. They run random workloads
+on a simulated disk, crash at every single disk operation in turn, and check after recovery that
+no acknowledged write is missing. This prints what they went through:
+
+```bash
+cargo test -p aegis-storage --test crash -- --nocapture
+```
+
+Micro-benchmarks of the storage engine on your own disk:
+
+```bash
+cargo bench --bench storage
+```
 
 ## Documents
 

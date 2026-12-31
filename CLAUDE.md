@@ -7,13 +7,19 @@ project of a first-year CS student who must be able to defend every part in inte
 
 ## Current status
 
-- **M0 (design and workspace): done.** CI is green on Linux, macOS and Windows. The user has not
-  yet approved the design decisions below. There is no database code.
-- **Next: M1, the storage engine** (`aegis-storage`). Do not start it without a go-ahead.
+- **M0 (design and workspace): done.** The user approved the design decisions in section 14 of
+  `DESIGN.md`.
+- **M1 (storage engine): done, awaiting the user's review.** `aegis-storage` is complete.
+  `aegis-env` has the disk traits, the PRNG and the stable hash, `aegis-sim` has the simulated
+  disk, `aegis-server` has the real one.
+- **Next: M2, MVCC and transactions** (`aegis-mvcc`). Do not start it without a go-ahead.
 
-Decisions the user has been asked to confirm (DESIGN.md section 14): the extra crate
-`aegis-env`, read validation instead of Cahill's SSI, hash sharding, a central timestamp
-oracle, and fixed cluster membership.
+Useful to know for M2:
+
+- `Options::filter_prefix` exists for MVCC: the filters must be built without the timestamp.
+- `ReadView::scan` does not use the Bloom filters. "The newest version at or before T" needs a
+  scan that skips tables by prefix, so M2 has to add one.
+- Garbage collection of old versions needs a hook in compaction (section 5.6). There is none yet.
 
 ## How to work
 
@@ -68,3 +74,7 @@ the name in the test that checks it.
   at the top, because Clippy's exemption only covers `#[test]` functions.
 - Shared dependency versions go in `[workspace.dependencies]` in the root `Cargo.toml`.
 - Never call `sleep` in a test.
+- Random tests take a seed from a fixed range, and print it when they fail. A test with faults
+  counts what happened and fails if it was too gentle (see `Coverage` in
+  `crates/aegis-storage/tests/crash.rs`).
+- Before trusting a new test, plant the bug it should catch and watch it fail.

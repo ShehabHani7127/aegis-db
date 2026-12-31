@@ -108,3 +108,117 @@ brackets.
    happen in AegisDB? What is the exact instant at which a transaction is committed? [8.1, 8.4]
 5. Why does AegisDB use a central timestamp oracle instead of the clocks of its machines? What does
    that cost? [7.4, 13]
+
+---
+
+## M1: The storage engine
+
+### What was built
+
+A key-value store for one machine that survives crashes. You give it a batch of puts and deletes.
+When it says "synced", that batch is safe, whatever happens next. The code is in
+`crates/aegis-storage`, and every part of it was written from scratch.
+
+**The journey of a write:**
+
+1. The batch is appended to the **write-ahead log** (WAL) with a checksum, and fsynced.
+2. It is inserted into the **MemTable**, a sorted map in memory. Now readers can see it.
+3. When the MemTable is full, it is written to disk as a sorted, immutable file, an **SSTable**.
+   The part of the log that held the same data is then deleted.
+4. **Compaction** merges small files into larger ones and throws away overwritten values.
+
+**The journey of a read:** look in the MemTable, then in the files, from the newest to the oldest,
+and stop at the first match. That sounds slow with many files. Two things make it fast. A **Bloom
+filter** says "certainly not in this file" without reading it, and a **binary search** in the
+index finds the one 4 KiB block that can hold the key.
+
+A good order for reading the code: `wal.rs`, `memtable.rs`, `table.rs`, `view.rs`, `engine.rs`,
+`compaction.rs`, `recovery.rs`. Then `tests/crash.rs`.
+
+### Why it was built that way
+
+**Why a log *and* sorted files?** Sorted files are good for reading, but inserting into the middle
+of one is slow. Appending to a log is fast, but searching it is slow. An LSM tree uses the log
+for safety, memory for sorting, and writes sorted files in one go.
+
+**Why are SSTables never modified?** Because then a crash cannot damage one that was finished. All
+the difficult questions move to one small file, the **manifest**, which lists the files that
+count. It is replaced with an atomic rename. At any moment, either the old list or the new list
+is valid, and never something in between.
+
+**Why does the order of steps matter so much?** Look at a flush: write the new file, fsync it, fsync
+the directory, replace the manifest, and only then delete the old log. Swap any two of these
+steps, and there is a moment when a crash loses data. "fsync the directory" surprises most
+people: a file's *name* is stored in the directory, and it needs an fsync of its own.
+
+**Why keep deleted keys as tombstones?** An older value may still sit in a file further down. If you
+simply forget the key, that old value becomes visible again. The marker can go only when no
+deeper level could hold the key.
+
+**Why do read views hold on to files?** A long scan has to see one consistent state while compaction
+replaces files underneath. We never delete a file while someone is reading it. In Rust this is
+almost free: files are shared through `Arc`, and we delete one when its count drops to one.
+
+### The hardest bug: a rule in our own design was wrong
+
+A crash often leaves a half-written record at the end of the log. That is harmless, and recovery
+drops it. But the same damage in the *middle* means that the disk has lost data we promised to
+keep. The M0 design had a simple rule: damage is fine in the last log file, and corruption in any
+other.
+
+It sounds right. Now follow this story:
+
+1. The machine crashes. Log file 3 ends in a torn record. That is normal.
+2. Recovery starts. It drops the torn record and creates log file 4 for new writes.
+3. **The machine crashes again**, before recovery has finished.
+4. Recovery starts again. It finds torn file 3, and file 3 is *no longer the last one*. According
+   to the rule, the database is corrupted, and it refuses to open.
+
+All the data is there, and the user cannot get to it. The rule that replaced it asks a better
+question: does the next file start exactly where the valid part of this one ends? After a normal
+switch it starts after the *complete* file, so a gap means corruption. After a recovery it starts
+right at the torn point, so all is well.
+
+To be sure, we put the old rule back and ran the crash tests. Four of the six failed within seconds,
+with exactly this story. The lesson: **recovery code can crash too.** The interesting bugs are not
+in the first crash, but in the second.
+
+### How do we know that it works?
+
+`tests/crash.rs` runs a random workload on a simulated disk. It counts the disk operations, then
+runs the same workload again and again and crashes at operation 0, 1, 2, and so on. After every
+crash, the contents must equal the state after the first *n* batches, for some *n* that includes
+everything acknowledged as synced. Then it crashes again, often during recovery. One run of the
+tests goes through 36,570 crashes, 12,096 of them during recovery, in a few seconds.
+
+But a test that passes might just be blind. So we tested the tests, in two ways:
+
+- **Left-out fsyncs.** The simulated disk can pretend to do an fsync without doing it. The suite
+  has to notice, and a test makes sure that it does.
+- **Planted bugs.** We broke the engine in 18 small ways, one at a time, such as a wrong
+  comparison or two swapped steps. The tests caught 17. The one that survived was the very check
+  from the story above: it worked, but no test would have noticed if somebody had removed it. Now
+  there is one, and all 18 are caught.
+
+A failing test found one more problem. If nobody called the background step, the engine never
+deleted files it no longer needed, and the disk would slowly fill up.
+
+### Words worth knowing
+
+| Word | Meaning |
+|---|---|
+| Write amplification | How often the same data is written to disk. Compaction pays with extra writes for faster reads |
+| Page cache | Memory where the operating system keeps written data until it reaches the disk. A power cut empties it |
+| Checksum (CRC) | A short number computed from data. If the data changes by accident, it almost never matches |
+| Mutation testing | Breaking code on purpose to see whether the tests notice |
+
+### Interview questions
+
+1. Walk me through what happens between `write(batch, Synced)` and its return. At which instant is
+   the data safe, and at which instant can readers see it? [`engine.rs`, 4.1]
+2. You write a new file and call `fsync` on it. The machine loses power. After the reboot the file
+   does not exist. How is that possible, and what was missing? [4.6]
+3. Why must compaction sometimes keep a tombstone? When may it be dropped? [4.8]
+4. A Bloom filter says "maybe". What does it cost if it is wrong, and why can it never be wrong in
+   the other direction? How large is the error with 10 bits per key? [4.5]
+5. `fsync` returns an error. Why is "try again" the wrong answer? [4.7]

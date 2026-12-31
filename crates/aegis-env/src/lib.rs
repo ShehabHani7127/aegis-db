@@ -11,5 +11,13 @@
 //!
 //! See `DESIGN.md` section 3 for the crate layering and section 9 for the simulator.
 //!
-//! **Status:** no code yet. The disk trait and the PRNG arrive in M1 with their first
-//! user, the storage engine. The clock and network traits arrive in M3.
+//! **Status:** the disk traits, the PRNG and the stable hash exist since M1. The clock and
+//! network traits arrive in M3.
+
+mod disk;
+mod hash;
+mod rng;
+
+pub use disk::{Disk, DiskFile, read_file};
+pub use hash::hash64;
+pub use rng::Rng;

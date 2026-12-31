@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["benches", "crates/*"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,6 +11,11 @@ publish = false
 
 # Every version is declared once, here. A crate opts in with `name.workspace = true`.
 [workspace.dependencies]
+aegis-env = { path = "crates/aegis-env" }
+aegis-server = { path = "crates/aegis-server" }
+aegis-sim = { path = "crates/aegis-sim" }
+aegis-storage = { path = "crates/aegis-storage" }
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
 
 [workspace.lints.rust]
@@ -28,3 +33,8 @@ expect_used = "warn"
 dbg_macro = "warn"
 todo = "warn"
 unimplemented = "warn"
+
+[profile.test]
+# The crash tests run the engine thousands of times. Debug assertions and overflow
+# checks stay on.
+opt-level = 2

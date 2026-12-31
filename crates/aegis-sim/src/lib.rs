@@ -11,5 +11,9 @@
 //! See `DESIGN.md` section 9 for the architecture, fault model and determinism rules
 //! (`DET-*`).
 //!
-//! **Status:** no code yet. The simulated disk arrives in M1, where the storage engine
-//! needs it for crash tests. Everything else is milestone M3.
+//! **Status:** the simulated disk exists since M1, where the storage engine needs it for
+//! crash tests. Everything else is milestone M3.
+
+mod disk;
+
+pub use disk::{SimDisk, SimFile, SyncTarget};
