@@ -293,10 +293,18 @@ fn run(
     for _ in 0..4 {
         let db = open(&disk, &mut rng).unwrap();
         model.recover(&db, coverage);
+        // Either the machine loses power, or only the program dies.
+        let killed = rng.chance(1, 3);
         if rng.chance(2, 3) {
-            disk.crash_at(disk.operations() + rng.below(400));
+            let operation = disk.operations() + rng.below(400);
+            if killed {
+                disk.kill_at(operation);
+            } else {
+                disk.crash_at(operation);
+            }
         }
         match run_clients(&db, &mut model, isolation, &mut rng, coverage) {
+            Ok(()) if killed => disk.kill(),
             Ok(()) => disk.crash(),
             Err(error) => assert!(disk.is_crashed(), "{error}"),
         }

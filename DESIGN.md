@@ -108,7 +108,7 @@ out. Any crate may use `aegis-sim` in its tests.
 
 ```mermaid
 flowchart BT
-    env["aegis-env<br/>traits, PRNG"]
+    env["aegis-env<br/>interfaces, PRNG"]
     storage["aegis-storage"] --> env
     raft["aegis-raft"] --> env
     sim["aegis-sim<br/>simulator, checkers"] --> env
@@ -138,31 +138,64 @@ problem. It is the one crate that was not in the original project outline.
 
 ### 3.2 The core does no I/O
 
-Raft, the shard state machine and the storage engine never open a socket, start a thread
-or look at a clock. Raft and the shard state machine take this to its conclusion. They are
-plain functions from an event to a list of effects:
+Core code never opens a socket, starts a thread or looks at a clock. A complete node is a
+**`Process`**: a program that is told what happened, and answers with what it wants to send.
 
 ```rust
-// Sketch, not final code.
-fn handle(&mut self, now: Time, event: Event) -> Vec<Effect>;
-
-enum Event  { Tick, Message { from: NodeId, bytes: Vec<u8> }, Persisted { upto: LogIndex } }
-enum Effect { Persist(WriteBatch), Send { to: NodeId, bytes: Vec<u8> }, Reply(ClientReply) }
+trait Process {
+    /// Reacts to an event.
+    fn handle(&mut self, now: Time, event: Event<'_>, out: &mut Outbox) -> Result<(), Fatal>;
+    /// When it wants to receive `Event::Wake`. Asked again after every event.
+    fn wake_at(&self) -> Option<Time>;
+}
+enum Event<'a> { Wake, Message { from: NodeId, bytes: &'a [u8] } }
+impl Outbox { fn send(&mut self, to: NodeId, bytes: Vec<u8>); }
 ```
 
-This style is called *sans-I/O*. A small loop around the core, the **driver**, performs the
-effects and feeds events back. There are two drivers: one in `aegis-sim`, which owns fake
-time and a fake network, and one in `aegis-server`, built on `tokio`.
+This style is called *sans-I/O*. A small loop around the program, the **driver**, delivers the
+messages, keeps the time and wakes the program when it asks for it. There are two drivers: one
+in `aegis-sim`, which owns fake time and a fake network, and one in `aegis-server`, built on
+`tokio` (M4). The program cannot tell which one it is running on.
+
+Three rules belong to this interface:
+
+- **Messages may leave at any moment**, even if a later step of the same call fails. So whatever
+  a message promises has to be durable before the message goes into the outbox (`RA-6`).
+- **`Fatal` is final.** After an error, such as a failed fsync, the program is never called
+  again. It has to start anew from what is on its disk.
+- **A wake-up time that has passed means "as soon as you have nothing else for me"**. A program
+  can use this to collect several messages and make them durable with one fsync.
+
+Raft and the shard state machine go one step further. They do not even use the disk, but say
+what should be stored. The program around them does it, and tells them when it is done:
+
+```rust
+// Sketch, to be decided in M4.
+enum Input  { Tick, Message { from: NodeId, message: Message }, Persisted { upto: LogIndex } }
+enum Effect { Persist(Entries), Send { to: NodeId, message: Message }, Apply(Entries) }
+```
 
 The usual alternative is to write everything as `async` code on `tokio` and replace the
 runtime in tests. That is harder to control: task scheduling, timers and socket behaviour
 all become hidden inputs. With sans-I/O there is nothing hidden to replace.
 
-### 3.3 The traits
+### 3.3 What a program gets from outside
+
+| What | How | In the simulator | In the real server |
+|---|---|---|---|
+| Time | The `now` of each event | A number, different on each machine | The operating system's monotonic clock |
+| Messages | `Event::Message` and `Outbox` | A queue with seeded loss, delay and partitions | TCP over `tokio` |
+| Randomness | A `Rng` with a seed | The seed of the run | A seed from the operating system |
+| Disk | The `Disk` trait | Files in memory that can tear, lose or corrupt writes | `std::fs`, with `fsync` |
+
+An earlier version of this design had a `Clock` and a `Transport` trait that programs would
+call. Passing the time and the messages in and out is simpler. There is no object to share, and
+a function that takes `now` as an argument cannot secretly look at the clock again.
+
+The disk is different. A program calls it directly, because the order of writes and fsyncs is
+part of its logic:
 
 ```rust
-// `Disk` is as built in M1. The others are sketches, each to be added when first used.
-
 /// Durable storage. Nothing survives a crash until `sync` returns Ok.
 trait Disk {
     type File: DiskFile;
@@ -179,33 +212,24 @@ trait DiskFile {
     fn size(&self) -> Result<u64>;
     fn sync(&mut self) -> Result<()>;
 }
-
-/// Monotonic time. Used only to decide when to act, never what is true.
-trait Clock { fn now(&self) -> Time; }
-
-/// Fire and forget. A message may be lost, delayed, duplicated or reordered.
-trait Transport { fn send(&self, to: NodeId, bytes: Vec<u8>); }
-
-/// Request and response, for code that is naturally sequential (section 3.4).
-trait Rpc { async fn call(&self, to: NodeId, request: Request) -> Result<Response, RpcError>; }
 ```
-
-| Trait | In the simulator | In the real server |
-|---|---|---|
-| `Disk` | In-memory files that can tear, lose or corrupt writes | `std::fs`, with `fsync` |
-| `Clock` | A number the event loop advances | The operating system's monotonic clock |
-| `Transport`, `Rpc` | An event queue with seeded loss, delay and partitions | TCP over `tokio` |
 
 ### 3.4 Where `async` is allowed
 
 Code that must react to anything at any time, such as Raft, is written as an event handler.
 Code that is a sequence of steps, such as "prepare on every shard, then get a timestamp,
 then record the decision", is much clearer as an `async fn`. So the transaction coordinator
-and the SQL executor are `async`, generic over the `Rpc` trait, and never mention `tokio`.
+and the SQL executor are `async`, generic over a trait for requests with answers, and never
+mention `tokio`. Both come in M5 and M6:
 
-An `async fn` compiles to a state machine that does nothing until it is polled. In the
-simulator, a small single-threaded executor polls it in an order fixed by the seed, so it
-stays deterministic. In production, `tokio` polls it.
+```rust
+// Sketch, to be decided in M5.
+trait Rpc { async fn call(&self, to: NodeId, request: Request) -> Result<Response, RpcError>; }
+```
+
+An `async fn` compiles to a state machine that does nothing until it is polled. So a small
+`Process` can own it and poll it when an answer arrives. That is deterministic, and the
+simulator needs no changes for it.
 
 ---
 
@@ -367,14 +391,30 @@ The full recovery procedure:
    WAL segment still needed.
 2. Check that no segment from there on is missing, and replay them in order into a MemTable.
    Each segment must continue at the sequence number that the log has reached so far.
-3. Delete SSTables that the manifest does not mention. A crash left them behind.
-4. Flush the MemTable to a level 0 file and create a fresh segment. Never append to a recovered
+3. Write the valid part of the last segment and the manifest again, each to a new file that
+   replaces the old one (see below).
+4. Delete SSTables that the manifest does not mention. A crash left them behind.
+5. Flush the MemTable to a level 0 file and create a fresh segment. Never append to a recovered
    segment: valid records after the torn point could come back to life in the next recovery.
-5. Install a manifest that names the new file and the new segment. Delete the old segments.
+6. Install a manifest that names the new file and the new segment. Delete the old segments.
 
 Steps 1 and 2 only read, so a corrupted database is left exactly as it was found. A crash
-during recovery is harmless: until step 5 installs the manifest, the old one is still valid, and
+during recovery is harmless: until step 6 installs the manifest, the old one is still valid, and
 the next attempt starts over.
+
+**What can be read is not always durable (`ST-8`).** Step 3 is there because a program can also be
+killed while the machine keeps running. The next program then finds everything the first one
+wrote, because it is still in the operating system's page cache. Some of it may never have been
+fsynced, and nothing says so. Calling `fsync` now would not be safe either: if an earlier `fsync`
+had failed, Linux considers the lost pages clean and does not write them again. Only a new copy is
+certain to reach the disk.
+
+Without step 3, a kill followed by a power failure during recovery could leave a new segment that
+continues a log whose end was lost, and the database refused to open. A lost rename of the manifest
+was as bad: step 4 deleted SSTables that the older manifest, which was the durable one, still
+needed. M1 had both bugs. They were found in M3, when the simulated disk learned what a killed
+program leaves behind. Older segments and SSTables need no copy, because they were fsynced before
+anything referred to them (`ST-4`, `ST-5`).
 
 **What this cannot detect.** If the very last fsynced batch rots and nothing was written
 after it, it looks exactly like a torn write. No local log can tell the difference
@@ -493,13 +533,14 @@ value survives further down, and deleted data comes back.
 
 | Name | Rule |
 |---|---|
-| `ST-1` | A batch acknowledged as durable is present after every later crash |
+| `ST-1` | A batch acknowledged as durable is present after every later crash, however often the program or the machine stops |
 | `ST-2` | A batch is atomic: after a crash all of it is visible or none of it |
 | `ST-3` | What survives is a prefix. If batch `n` survived, so did every batch before it |
 | `ST-4` | A WAL segment is fully fsynced before the next segment accepts a record |
 | `ST-5` | Files are deleted only after a durable manifest stops mentioning them |
 | `ST-6` | Compaction never changes the result of a read, except for entries that the filter removed |
 | `ST-7` | Corrupted bytes are reported as an error, never returned as data |
+| `ST-8` | Recovery relies on what it has read only after making it durable itself |
 
 `ST-3` matters beyond this section. The Raft layer writes applied data *without* an fsync, and
 `ST-3` is what makes that safe (section 6.4).
@@ -1003,6 +1044,15 @@ The loop takes the earliest event, moves the clock to its time, runs it, and que
 it causes. Nothing ever waits. An hour of simulated time in which little happens passes in an
 instant, so rare timing bugs can be hunted at high speed.
 
+`Simulation` in `aegis-sim` is this loop. It runs *servers*, which have a disk and can crash, and
+*clients*, which never crash, so they can remember what they were told. Both are ordinary
+programs (section 3.2) and share the same bad network. A test can look at all of them after every
+event. When a program returns an error although nothing was done to its disk, the run fails.
+
+M3 tests the simulator with a small replicated store, because Raft does not exist yet
+(`crates/aegis-sim/tests/register`). It is the quorum register of Attiya, Bar-Noy and Dolev, which
+is linearizable without any consensus, but can only read and write.
+
 ### 9.2 Determinism rules
 
 One hidden input is enough to break replay, so the rules are enforced by tools where possible.
@@ -1010,18 +1060,21 @@ One hidden input is enough to break replay, so the rules are enforced by tools w
 | Name | Banned in core crates | Why | Use instead | Enforced by |
 |---|---|---|---|---|
 | `DET-1` | `HashMap`, `HashSet` | Iteration order differs per process | `BTreeMap`, `BTreeSet` | Clippy |
-| `DET-2` | `Instant`, `SystemTime`, `sleep` | Real time | The `Clock` trait | Clippy |
+| `DET-2` | `Instant`, `SystemTime`, `sleep` | Real time | The `now` of each event | Clippy |
 | `DET-3` | Starting threads | The OS schedules them | Events and the driver | Clippy |
-| `DET-4` | `std::fs`, `std::net` | Real I/O | The `Disk` and network traits | Clippy |
+| `DET-4` | `std::fs`, `std::net` | Real I/O | The `Disk` trait, events and the outbox | Clippy |
 | `DET-5` | Randomness from the OS | Differs per run | The seeded PRNG | Clippy, and the ban on external crates |
 | `DET-6` | Floating point in decisions, addresses as values | May differ per platform | Integers, explicit ids | Review, and the check below |
+| `DET-7` | Environment variables | Differ per machine | Options passed as arguments | Clippy |
 
 The bans are in `clippy.toml` in the workspace root. Clippy cannot list all of `std::fs` at
 once, so it names the entry points that matter.
 
-The final check is direct. The simulator writes every event to a trace. One test runs a seed
-twice and compares the traces byte by byte. Another compares the hash of a trace with a stored
-value on Linux, macOS and Windows.
+The final check is direct. The simulator writes every event to a trace, with a hash of every
+message and of every change of a disk. One test runs 50 seeds twice and compares the traces byte
+by byte. Another compares the hashes of four traces with stored values, on Linux, macOS and
+Windows. If two traces differ, `first_difference` finds the first line that does, which is close
+to the hidden input.
 
 **Independent random streams.** Network, disk, nemesis and workload each get their own PRNG,
 derived from the seed. If they shared one, adding a single random call to the disk would change
@@ -1031,11 +1084,24 @@ every network delay after it, and small code changes would make old seeds useles
 
 | Part | Faults |
 |---|---|
-| Network | Loss, delay, duplication, reordering, partitions between any groups, one-way partitions |
-| Disk, on a crash | Each 512-byte sector not yet fsynced independently survives, is lost, or is torn. New files and renames may vanish if the directory was not fsynced |
-| Disk, while running | `fsync` errors, after which the unsynced data may be gone. Bit flips in stored data |
-| Process | Crash at any event, restart after any delay |
-| Clock | Each node has its own rate and offset, and can jump forward |
+| Network | Loss, delay, duplication, reordering, partitions between any groups, one-way partitions, and links cut in no particular pattern |
+| Machine | Power failure, at any event or in the middle of any disk operation, also during recovery. Each 512-byte sector not yet fsynced independently survives, is lost, or is torn. New files and renames may vanish if the directory was not fsynced |
+| Program | Killed at the same moments. The page cache survives, so unsynced data can be read, but is still not durable |
+| All servers | The same at once, as in a data centre without power |
+| Disk, while running | `fsync` errors, after which the unsynced data may be gone, although a later `fsync` succeeds |
+| Clock | Each machine has its own offset and speed, and its clock can jump forward |
+
+**Every run is hostile in its own way.** `Faults::random` leaves out about half of the faults, and
+gives the others a random strength. The workload varies too. If everything went wrong all the
+time, one fault would hide the bugs that another one reveals: in a network that is always split,
+nobody gets far enough to be hurt by a disk. This is known as *swarm testing* (Groce et al., 2012).
+
+**After the storm, calm.** Each run ends with a time without faults. Then everything has to work
+again, and a new client reads all keys one last time. This catches programs that are safe only
+because they are stuck, and writes that were lost without anybody noticing.
+
+Bit flips in stored data are tested for the storage engine alone (`tests/corruption.rs`), not in
+clusters.
 
 ### 9.4 Checking single-key histories
 
@@ -1055,6 +1121,23 @@ The checker is a search, following Wing and Gong with Lowe's improvements, as in
 The problem is NP-complete, so the worst case is exponential. Splitting the history by key
 keeps the searches small. If one still exceeds its budget, the result is reported as
 **unknown**. Unknown is never counted as a pass.
+
+**Unanswered calls are the expensive part.** Each may have happened at any time or not at all, and
+chaos produces many of them. Two steps before the search remove most of this uncertainty. They work
+best if every written value is unique, so the workloads make sure of that:
+
+- If only one call can have written a value, and somebody saw it, then that call took effect before
+  the observation ended. So it has a latest possible end after all.
+- If nobody saw the value, the call can be left out, because it explains nothing. The one exception
+  is a history with a failed `CompareAndSet`, which an unseen write may explain.
+
+Both are exact, not approximations. A test compares the checker with a simple brute-force version
+on 60,000 small histories, half of them with values that are not unique. The effect is large: of
+1,500 correct runs of the store from section 9.1, 70 end as unknown without these steps, and none
+with them.
+
+If a history is not linearizable, neither is any longer one that begins with it. So binary search
+finds the first impossible answer, and the error message shows the history up to that point.
 
 ### 9.5 Checking transactions
 
@@ -1084,18 +1167,27 @@ transaction id once the faults have stopped.
 
 "1,000 seeds passed" means nothing if the simulator cannot find bugs. Two safeguards:
 
-- **Planted bugs.** Test-only switches turn real safety rules off, for example skipping an
-  fsync before voting, committing entries of an older term by counting (`RA-8`), taking no read
-  locks in `Prepare`, or forgetting finished transactions too early. The suite must catch every one of them within a fixed number of
-  seeds.
+- **Planted bugs.** Test-only switches turn real safety rules off. The suite must catch every one
+  of them within a fixed number of seeds. The store of M3 has ten, for example sending a
+  confirmation before the fsync, counting a duplicate answer twice, or trusting the clock. The
+  database will have its own, such as skipping an fsync before voting, committing entries of an
+  older term by counting (`RA-8`), taking no read locks in `Prepare`, or forgetting finished
+  transactions too early.
 - **Coverage counters.** Each run counts events such as leader changes, snapshots installed,
   torn records found, and transactions finished by recovery. The suite fails if any of these
   never happened, because then the test was too gentle to prove anything.
 
 ### 9.8 Reproducing a failure
 
-A failing seed prints a command that runs it again with the full trace. Every seed that ever
-found a real bug is added to a list that is run on every commit.
+A failing seed prints a command that runs it again with the full trace, such as:
+
+```bash
+AEGIS_SEEDS=42 cargo test -p aegis-sim --test chaos a_correct_store_survives_everything -- --nocapture
+```
+
+With a range, such as `AEGIS_SEEDS=1000..2000`, the same tests run other seeds than usual. CI uses
+this to try 20,000 new seeds on every push. From M4 on, every seed that ever found a real bug is
+added to a list that is run on every commit.
 
 ---
 
@@ -1167,14 +1259,14 @@ only, because an open port that can kill the database should not be reachable fr
 | M0 Design | Workspace builds. The architecture test passes on Linux, macOS and Windows |
 | M1 Storage | `tests/crash.rs`: random workloads, a crash at **every** disk operation in turn, more crashes during recovery, comparison with a model. The same test must fail when fsyncs are left out. `tests/model.rs`: views stay correct during compaction. `tests/corruption.rs`: a bit flip in every byte of every file. Together they check `ST-1` to `ST-7` |
 | M2 MVCC | `tests/anomalies.rs`: one test per anomaly in section 5.3, including that write skew and phantoms *do* happen under snapshot isolation. `tests/interleavings.rs`: random interleavings with compaction and crashes. A model predicts every read and the outcome of every commit, and the history goes through the check of section 9.5, which must reject histories under snapshot isolation. `tests/prepared.rs`: overlapping commits, with rules left out on purpose. Together they check `TX-1` to `TX-5` |
-| M3 Simulator | Same seed, same bytes, on three operating systems. The checker rejects known bad histories |
+| M3 Simulator | `tests/chaos.rs`: the same seed gives the same trace byte for byte, and the same hash on three operating systems. 1,000 seeds with faults find nothing wrong with a correct store, and all ten planted bugs are found. The linearizability checker accepts and rejects known histories, and agrees with brute force on 60,000 small ones |
 | M4 Raft | At least 1,000 seeds with faults, no violation and no unknown. All planted Raft bugs are caught |
 | M5 Cluster | At least 500 seeds of cross-shard transfers with the total conserved. All planted 2PC bugs are caught |
 | M6 SQL and benchmarks | Parser and executor tests. One script regenerates every table in `results/` |
 | M7 Dashboard and report | A fresh clone starts a 5-node cluster and the dashboard with one command |
 
 CI runs formatting, Clippy and all tests on Linux, macOS and Windows for every push. From M3 on
-it also runs a fixed set of seeds and a batch of new ones.
+it also runs a fixed set of seeds and a batch of new ones (section 9.8).
 
 ---
 
@@ -1207,6 +1299,11 @@ These are accepted from the start and will be repeated in `REPORT.md`:
 - **A shard has to fit in memory** while a snapshot is transferred (section 6.5).
 - **Simulation tests the core, not the edges.** The `tokio` driver, the real disk code and the
   operating system are outside the simulator and need ordinary integration tests.
+- **In the simulator, work takes no time.** A program reacts to an event in one instant, and disks
+  answer at once. So the simulator cannot show what happens when a disk is slow, or when requests
+  arrive faster than they are handled.
+- **The linearizability checker can give up** on a long history with many unanswered calls,
+  above all if the history is wrong. The test then fails with "unknown" and does not say why.
 - **Passing seeds are evidence, not proof.** They show that no bug was found in the schedules
   that were tried.
 
@@ -1217,6 +1314,9 @@ These are accepted from the start and will be repeated in `REPORT.md`:
 | Decision | Alternative | Why |
 |---|---|---|
 | Core without I/O, two drivers | `async` everywhere with a fake runtime | No hidden inputs, and each part can be tested as a plain function |
+| Programs are given the time and messages | `Clock` and `Transport` traits that they call | Nothing to share, and no way to look at the clock twice. The disk stays a trait, because the order of its operations is part of the logic |
+| Recovery writes the log and manifest again | Trust what can be read, or call `fsync` again | A killed program leaves data in the page cache that may never reach the disk. Costs one extra copy of the last segment when opening |
+| Quorum register to test the simulator | Wait for Raft in M4 | The simulator has to find known bugs before it can be trusted with unknown ones |
 | Extra crate `aegis-env` | Traits in `aegis-sim` or `aegis-storage` | Production code must not depend on its test harness |
 | `BTreeMap` as MemTable | Skip list | One writer per engine, so lock-free inserts gain little, and a fast skip list needs `unsafe` |
 | `durable_seq` in each WAL record | Stop silently at the first bad record | Tells most corruption apart from a torn write |
@@ -1252,6 +1352,9 @@ These are accepted from the start and will be repeated in `REPORT.md`:
   Distributed Computing, 1993.
 - G. Lowe. *Testing for Linearizability.* Concurrency and Computation: Practice and Experience,
   2017. The Porcupine checker builds on it.
+- H. Attiya, A. Bar-Noy, D. Dolev. *Sharing Memory Robustly in Message-Passing Systems.* Journal
+  of the ACM, 1995. The quorum register that tests the simulator.
+- A. Groce et al. *Swarm Testing.* ISSTA 2012. Why each run should leave out some faults.
 - R. Alagappan et al. *Protocol-Aware Recovery for Consensus-Based Storage.* FAST 2018.
   Corruption versus crashes in replicated logs.
 - A. Rebello et al. *Can Applications Recover from fsync Failures?* USENIX ATC 2020.

@@ -1,4 +1,4 @@
-# Determinism guard rails (DESIGN.md section 9.2, rules DET-1 to DET-5).
+# Determinism guard rails (DESIGN.md section 9.2, rules DET-1 to DET-5 and DET-7).
 #
 # Everything banned here is a way for the outside world to leak into the core and
 # break "same seed, same trace". Clippy uses the clippy.toml nearest to a crate, so
@@ -12,16 +12,18 @@ disallowed-types = [
     { path = "std::collections::HashMap", reason = "iteration order is randomised per process; use BTreeMap (DET-1)" },
     { path = "std::collections::HashSet", reason = "iteration order is randomised per process; use BTreeSet (DET-1)" },
     { path = "std::hash::RandomState", reason = "randomness comes from the seeded PRNG only (DET-5)" },
-    { path = "std::time::Instant", reason = "take the time from the Clock in aegis-env (DET-2)" },
-    { path = "std::time::SystemTime", reason = "take the time from the Clock in aegis-env (DET-2)" },
+    { path = "std::time::Instant", reason = "a Process is told what time it is (DET-2)" },
+    { path = "std::time::SystemTime", reason = "a Process is told what time it is (DET-2)" },
     { path = "std::fs::File", reason = "go through the Disk trait in aegis-env (DET-4)" },
     { path = "std::fs::OpenOptions", reason = "go through the Disk trait in aegis-env (DET-4)" },
-    { path = "std::net::TcpStream", reason = "go through the network traits in aegis-env (DET-4)" },
-    { path = "std::net::TcpListener", reason = "go through the network traits in aegis-env (DET-4)" },
-    { path = "std::net::UdpSocket", reason = "go through the network traits in aegis-env (DET-4)" },
+    { path = "std::net::TcpStream", reason = "a Process is given its messages, and sends through its Outbox (DET-4)" },
+    { path = "std::net::TcpListener", reason = "a Process is given its messages, and sends through its Outbox (DET-4)" },
+    { path = "std::net::UdpSocket", reason = "a Process is given its messages, and sends through its Outbox (DET-4)" },
 ]
 
 disallowed-methods = [
+    { path = "std::env::var", reason = "the environment is a hidden input; pass options instead (DET-7)" },
+    { path = "std::env::var_os", reason = "the environment is a hidden input; pass options instead (DET-7)" },
     { path = "std::thread::sleep", reason = "tests and core code wait on the simulated clock only (DET-2)" },
     { path = "std::thread::spawn", reason = "library crates never start threads; the driver decides what runs when (DET-3)" },
     { path = "std::thread::scope", reason = "library crates never start threads; the driver decides what runs when (DET-3)" },

@@ -60,6 +60,20 @@ pub(crate) fn recover<D: Disk>(
 
     // From here on the disk changes. A crash at any point leaves the old manifest in
     // place, and the next attempt starts from the beginning.
+    for name in [manifest::TEMPORARY_NAME, wal::TEMPORARY_NAME] {
+        if names.iter().any(|other| other == name) {
+            disk.remove(name)?;
+        }
+    }
+    // ST-8: what could be read is not always durable. If the previous program was killed,
+    // its last writes may exist only in the page cache, and if a sync had failed, another
+    // sync would not help. So write again whatever the next steps rely on. Older segments
+    // and all tables were synced before anything referred to them.
+    if let Some((id, valid)) = &replay.last_segment {
+        wal::rewrite_segment(disk, *id, valid)?;
+        // This also makes the new name of the segment durable.
+        manifest.install(disk)?;
+    }
     remove_orphans(disk, &names, &manifest)?;
     if !replay.memtable.is_empty()? {
         let entries = replay.memtable.iter(&[], u64::MAX);
@@ -134,6 +148,8 @@ struct Replay {
     memtable: Arc<MemTable>,
     next_seq: u64,
     report: RecoveryReport,
+    /// The number and the valid contents of the last segment that could be read.
+    last_segment: Option<(u64, Vec<u8>)>,
 }
 
 /// Collects all writes that are in the log but not in a table.
@@ -142,6 +158,7 @@ fn replay<D: Disk>(disk: &D, manifest: &Manifest, segments: &BTreeSet<u64>) -> R
         memtable: Arc::default(),
         next_seq: manifest.next_seq,
         report: RecoveryReport::default(),
+        last_segment: None,
     };
     let last = segments.last().copied().unwrap_or(0);
     if manifest.first_segment == u64::MAX {
@@ -152,7 +169,7 @@ fn replay<D: Disk>(disk: &D, manifest: &Manifest, segments: &BTreeSet<u64>) -> R
         if !segments.contains(&id) {
             return Err(Error::corruption(&name, "the segment is missing"));
         }
-        let bytes = read_file(disk, &name)?;
+        let mut bytes = read_file(disk, &name)?;
         let Some(segment) = wal::read_segment(id, &bytes)? else {
             continue;
         };
@@ -173,6 +190,8 @@ fn replay<D: Disk>(disk: &D, manifest: &Manifest, segments: &BTreeSet<u64>) -> R
         replay.next_seq = segment.next_seq;
         replay.report.replayed_batches += segment.batches.len() as u64;
         replay.report.torn_bytes += segment.torn_bytes as u64;
+        bytes.truncate(bytes.len() - segment.torn_bytes);
+        replay.last_segment = Some((id, bytes));
     }
     Ok(replay)
 }
@@ -182,7 +201,7 @@ fn remove_orphans<D: Disk>(disk: &D, names: &[String], manifest: &Manifest) -> R
     let tables = manifest.levels.iter().flatten();
     let live: BTreeSet<String> = tables.map(|table| table::file_name(table.id)).collect();
     for name in names {
-        if name == manifest::TEMPORARY_NAME || (is_table(name) && !live.contains(name)) {
+        if is_table(name) && !live.contains(name) {
             disk.remove(name)?;
         }
     }

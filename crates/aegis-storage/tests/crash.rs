@@ -1,5 +1,5 @@
-//! Crashes the engine at every disk operation of many random runs, and checks that no
-//! acknowledged data is lost. This covers `ST-1`, `ST-2`, `ST-3` and `ST-5`.
+//! Stops the engine at every disk operation of many random runs, by a power failure or by
+//! killing the program, and checks that no acknowledged data is lost. This covers `ST-1`, `ST-2`, `ST-3` and `ST-5`.
 
 #![allow(clippy::unwrap_used, reason = "in a test, a panic is a failure")]
 
@@ -10,6 +10,10 @@ use aegis_sim::{SimDisk, SyncTarget};
 use aegis_storage::{Durability, Engine, Error, WriteBatch};
 
 use common::{Model, Step, contents, open, random_steps};
+
+/// The most disk operations that a recovery takes in these tests. If this number were too
+/// small, the last steps would hardly ever be interrupted, and bugs in them would stay hidden.
+const RECOVERY: u64 = 40;
 
 /// Everything that was written, and how much of it must survive.
 struct History {
@@ -102,13 +106,45 @@ struct Coverage {
     deleted_tables: u64,
 }
 
-/// Runs a random workload, crashes at operation `crash_at`, recovers and checks the
+/// How the engine is interrupted.
+#[derive(Clone, Copy, Debug)]
+enum Stop {
+    /// Writes that were not synced may be gone.
+    PowerFailure,
+    /// The next program finds everything, but some of it is still not durable. If it relies
+    /// on that, a power failure later on does the damage.
+    Kill,
+}
+
+impl Stop {
+    const ALL: [Self; 2] = [Self::PowerFailure, Self::Kill];
+
+    fn random(rng: &mut Rng) -> Self {
+        Self::ALL[rng.below(2) as usize]
+    }
+
+    fn at(self, disk: &SimDisk, operation: u64) {
+        match self {
+            Self::PowerFailure => disk.crash_at(operation),
+            Self::Kill => disk.kill_at(operation),
+        }
+    }
+
+    fn now(self, disk: &SimDisk) {
+        match self {
+            Self::PowerFailure => disk.crash(),
+            Self::Kill => disk.kill(),
+        }
+    }
+}
+
+/// Runs a random workload, stops it at operation `stop_at`, recovers and checks the
 /// result. Then does it again on the same disk, and again.
 ///
-/// Returns `None` if the workload finished before the crash.
+/// Returns `None` if the workload finished before it was stopped.
 fn crash_run(
     seed: u64,
-    crash_at: u64,
+    (stop, stop_at): (Stop, u64),
     synced: u64,
     planted_bug: Option<SyncTarget>,
     coverage: &mut Coverage,
@@ -121,8 +157,8 @@ fn crash_run(
     let mut history = History::new();
     let steps = random_steps(&mut rng, 60, synced);
 
-    // The first crash is at a fixed point, so that the caller can try every one of them.
-    disk.crash_at(crash_at);
+    // The first stop is at a fixed point, so that the caller can try every one of them.
+    stop.at(&disk, stop_at);
     let finished = match open(&disk, &mut rng) {
         Ok(engine) => history.run(&engine, &steps),
         Err(Error::Io(_)) => false,
@@ -136,9 +172,10 @@ fn crash_run(
         coverage.crashes += 1;
         disk.restart();
         if round < 2 {
-            let limit = if rng.chance(1, 2) { 15 } else { 200 };
-            disk.crash_at(disk.operations() + rng.below(limit));
+            let limit = if rng.chance(1, 2) { RECOVERY } else { 200 };
+            Stop::random(&mut rng).at(&disk, disk.operations() + rng.below(limit));
         }
+        let start = disk.operations();
         let engine = match open(&disk, &mut rng) {
             Ok(engine) => engine,
             Err(Error::Io(_)) if disk.is_crashed() => {
@@ -147,6 +184,8 @@ fn crash_run(
             }
             Err(error) => return Err(error.to_string()),
         };
+        let operations = disk.operations() - start;
+        assert!(operations <= RECOVERY, "RECOVERY must be {operations}");
         let report = engine.recovery_report();
         coverage.torn_logs += u64::from(report.torn_bytes > 0);
         coverage.replayed_batches += report.replayed_batches;
@@ -157,8 +196,8 @@ fn crash_run(
         coverage.compactions += stats.compactions;
         coverage.dropped_tombstones += stats.dropped_tombstones;
         coverage.deleted_tables += stats.deleted_tables;
-        // Rounds that did not crash on their own end with a crash between operations.
-        disk.crash();
+        // Rounds that were not stopped by then end between two operations.
+        Stop::random(&mut rng).now(&disk);
     }
     disk.restart();
     let engine = open(&disk, &mut rng).map_err(|error| error.to_string())?;
@@ -166,19 +205,19 @@ fn crash_run(
     Ok(Some(()))
 }
 
-/// Tries every crash point for each seed. Returns the first failure.
+/// Tries to stop at every operation for each seed. Returns the first failure.
 fn crash_everywhere(
     seeds: std::ops::Range<u64>,
     synced: u64,
     planted_bug: Option<SyncTarget>,
     coverage: &mut Coverage,
 ) -> Result<(), String> {
-    for seed in seeds {
-        for crash_at in 0.. {
-            match crash_run(seed, crash_at, synced, planted_bug, coverage) {
+    for (seed, stop) in seeds.flat_map(|seed| Stop::ALL.map(|stop| (seed, stop))) {
+        for at in 0.. {
+            match crash_run(seed, (stop, at), synced, planted_bug, coverage) {
                 Ok(Some(())) => {}
                 Ok(None) => break,
-                Err(error) => return Err(format!("seed {seed}, crash at {crash_at}: {error}")),
+                Err(error) => return Err(format!("seed {seed}, {stop:?} at {at}: {error}")),
             }
         }
     }
@@ -234,6 +273,7 @@ fn a_missing_sync_is_noticed() {
         SyncTarget::Files(".wal"),
         SyncTarget::Files(".sst"),
         SyncTarget::Files("MANIFEST.tmp"),
+        SyncTarget::Files("wal.tmp"),
         SyncTarget::Directory,
     ] {
         for synced in [100, 0] {
@@ -246,7 +286,7 @@ fn a_missing_sync_is_noticed() {
 
 #[test]
 fn a_failed_sync_stops_the_engine_and_loses_nothing() {
-    for seed in 0..12 {
+    for (seed, stop) in (0..12).flat_map(|seed| Stop::ALL.map(|stop| (seed, stop))) {
         for fail_at in 0.. {
             let mut rng = Rng::from_seed(seed);
             let disk = SimDisk::new(rng.fork());
@@ -265,11 +305,23 @@ fn a_failed_sync_stops_the_engine_and_loses_nothing() {
             assert!(matches!(engine.get(b"k"), Err(Error::Stopped)));
             assert!(matches!(engine.run_background_step(), Err(Error::Stopped)));
 
-            disk.crash();
-            disk.restart();
-            let engine = open(&disk, &mut rng).unwrap();
-            if let Err(error) = history.check(&engine) {
-                panic!("seed {seed}, failed sync at {fail_at}: {error}");
+            // If only the program is killed, the next one can read data that the failed sync
+            // has lost. It must not believe that this data is on the disk.
+            stop.now(&disk);
+            for round in 0..3 {
+                disk.restart();
+                if round < 2 {
+                    disk.crash_at(disk.operations() + rng.below(RECOVERY));
+                }
+                let result = match open(&disk, &mut rng) {
+                    Ok(engine) => history.check(&engine),
+                    Err(_) if disk.is_crashed() => Ok(()),
+                    Err(error) => Err(error.to_string()),
+                };
+                if let Err(error) = result {
+                    panic!("seed {seed}, failed sync at {fail_at}, then {stop:?}: {error}");
+                }
+                disk.crash();
             }
         }
     }

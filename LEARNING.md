@@ -320,7 +320,7 @@ surprise means that you have not understood something yet.
   that they *do* happen under snapshot isolation. That proves the story really contains the problem.
 - `tests/interleavings.rs` runs up to five transactions at once in a random order, with compaction
   and crashes in between. A simple model predicts every single read, and also whether each commit
-  must succeed or abort. One run has 16,406 commits, 5,391 conflicts and 600 crashes. In the end, a
+  must succeed or abort. One run has 16,202 commits, 5,355 conflicts and 600 crashes. In the end, a
   checker replays all transactions one after the other and compares what they saw.
 - The checker is tested too: it gets 50 histories from snapshot isolation, and rejects all 50.
 - `tests/prepared.rs` looks ahead to M5, where many commits overlap. It also leaves out each of the
@@ -346,3 +346,142 @@ surprise means that you have not understood something yet.
 4. The timestamp in the key is inverted, and zero bytes are escaped. What would go wrong without
    each of these? [5.1]
 5. When may a delete marker be removed? Why is it not enough to look in the deeper levels? [5.6]
+
+---
+
+## M3: The deterministic simulator
+
+### What was built
+
+A fake world in which a whole cluster runs in a single thread. It has fake clocks, a fake network and
+fake disks, and all of them misbehave. The code is in `crates/aegis-sim`.
+
+**The main idea is that one number decides everything.** That number is the *seed*. It determines how
+long each message takes, which ones get lost, and who loses power at which moment. If something goes
+wrong with seed 4711, then seed 4711 will go wrong in the same way tomorrow, on any computer. For
+distributed systems this is almost a superpower, because their bugs normally cannot be repeated.
+
+The simulator itself is a simple loop:
+
+1. Take the earliest event from a list of future events.
+2. Set the clock to the time of that event.
+3. Let the program react. It may send messages, which become new events in the list.
+
+Nobody ever waits. The 1,000 runs of our main test last 20 seconds each, so more than 5 hours in
+total. On our development machine they take less than 3 seconds.
+
+A good order for reading the code: `process.rs` in `aegis-env`, then `simulation.rs`, `network.rs`,
+`faults.rs` and `linear.rs`. Then `tests/register/mod.rs`, a small database to try it on.
+
+### Why the program must not know
+
+The trick works only if the program has no other source of surprises. So a program (a `Process`) never
+asks what time it is, and never opens a connection. It is a function that is *told*: "It is now 12.5,
+and this message arrived." It answers: "Then send these two messages, and wake me at 13.0."
+
+In production, a real server will do the talking. In a test, the simulator does. The program cannot
+tell the difference, so what we test is what we run.
+
+How do we know that no surprise is left? The simulator writes down everything that happens. We run
+the same seed twice and compare the two texts, byte by byte. We also compare a fingerprint of them
+on Linux, macOS and Windows.
+
+### What does "correct" mean?
+
+The clients write down what they asked and what they were told. Then a checker asks: **could one
+simple computer, doing one thing at a time, have given these answers?** If so, the history is called
+*linearizable*.
+
+| Client A | Client B | Client C | Fine? |
+|---|---|---|---|
+| writes 1, done | | then reads 1 | Yes |
+| writes 1, still waiting | reads 1 | | Yes, the write has already happened |
+| writes 1, still waiting | reads 1 | then reads *nothing* | No! A value cannot become old again |
+
+The third line is a real mistake in many systems. No single answer is wrong, only the combination.
+
+Now imagine that A never gets an answer. Did the write happen? A cannot know. It may even happen
+later, because the message may still be on its way. The checker has to accept all of these. Treating
+"no answer" as "it failed" is a classic mistake.
+
+### The bug it found in our own code
+
+Until now, our fake disk knew only one kind of accident: the power fails. In M3 we added a second
+one, a **killed program**. It sounds more harmless, because the computer keeps running, and
+everything the program wrote is still there. That is exactly the trap:
+
+1. The program writes to its log, and is killed before the fsync.
+2. The next program starts and reads the log. Everything looks fine. But the data is only in the
+   *memory* of the operating system, not on the disk.
+3. It believes what it sees, and creates a new log file that begins with "I continue after write 2".
+4. Now the power fails. Writes 1 and 2 are gone, but the new file is there.
+5. The next start finds a file that continues something that does not exist. The database says
+   "corrupted" and refuses to open.
+
+This was in our storage engine since M1, through more than 36,000 simulated crashes. None of them
+could find it, because we had never thought of this kind of accident. With kills, the test found it
+at once.
+
+Then we looked for more of the same kind and found a second bug, in how files are deleted. The rule
+we broke has a name now, `ST-8`: **being able to read something does not mean that it is on the
+disk.** Recovery now writes what it has read again before it relies on it.
+
+There was a last surprise. After the fix, we took it out again to see whether the main crash test
+would complain. It did not! Recovery had become longer, and the random crashes now came too early to
+hit the dangerous spot. **A fix can blind the very test that found the bug.** The test now checks
+this itself.
+
+### The hardest problem: the checker gave up
+
+Checking a history means trying different orders. With good chaos, many calls get no answer, and
+each of those may have happened at any time or never. Every one of them doubles the possibilities.
+Out of 1,500 correct runs, the checker gave up on 70.
+
+We tried two clever ways to skip work during the search. We measured both, and neither was good: one
+even made normal histories slower. So we threw them away.
+
+What worked was thinking *before* searching. Every value is written only once. So if somebody read
+the value 17, then the write of 17 must have happened before that read ended, answer or not. And if
+nobody ever saw 17, it does not matter whether it was written. Almost all of the uncertainty
+disappears. The checker no longer gives up on any of these runs, and checking all of them takes 0.1
+seconds instead of 14.
+
+The lesson: measure your clever ideas, and be ready to delete them.
+
+### How do we know that it works?
+
+A simulator that finds nothing is either running a correct program or is blind. So we gave it a small
+replicated store with **ten bugs that can be switched on**, all of them mistakes that people really
+make. At first two were hardly ever found, or never. Each of them taught us something:
+
+- Our faults were too polite. Machines failed only one at a time, and never in the middle of a write.
+- Our clients were too much alike. Some bugs show only if a client is impatient, or alone.
+
+So now every run is different: other faults, other numbers of servers, other habits. This is called
+*swarm testing*. All ten bugs are found, the slowest one by seed 660.
+
+One run of the correct store goes through 133,160 calls, 5,342 network partitions, 1,440 power
+failures and 1,449 kills. We also planted 28 bugs in the simulator and the checker. 23 were caught.
+The other five showed gaps in our tests, and are caught now.
+
+### Words worth knowing
+
+| Word | Meaning |
+|---|---|
+| Seed | The number from which all "random" decisions follow |
+| Deterministic | Same input, same result, every time |
+| Linearizable | Looks like a single computer that does one thing at a time |
+| Quorum | Enough machines that any two groups of this size have a member in common, usually a majority |
+| Page cache | Memory where the operating system keeps file contents before they reach the disk |
+
+### Interview questions
+
+1. What is deterministic simulation testing, and what must a program *not* do to make it possible? Name
+   three hidden inputs. [9.2]
+2. A client writes a value and gets no answer. What may have happened? What would go wrong if a checker
+   treated this as "the write failed"? [9.6]
+3. Give a history in which every single answer looks reasonable, but which is not linearizable. [9.4]
+4. A program is killed with `kill -9`, and later the power fails. Why can this lose more than the power
+   failure alone would lead you to expect? How does recovery protect itself? [4.4]
+5. Your simulator ran 10,000 seeds and found nothing. How do you convince somebody that this means
+   something? [9.7]

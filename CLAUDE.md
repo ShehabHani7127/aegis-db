@@ -12,14 +12,20 @@ project of a first-year CS student who must be able to defend every part in inte
 - **M1 (storage engine): done and approved.** `aegis-storage`, plus the disk traits, the PRNG and
   the stable hash in `aegis-env`, the simulated disk in `aegis-sim`, the real one in
   `aegis-server`.
-- **M2 (MVCC and transactions): done, awaiting the user's review.** `aegis-mvcc` has `Database` for
-  one node, and `Snapshot` and `LockTable` for the shards of M5. `aegis-sim` has
-  `check_serial_order`, the checker for transactions.
-- **Next: M3, the deterministic simulator** (`aegis-sim`): clock, network, and the linearizability
-  checker. Do not start it without a go-ahead.
+- **M2 (MVCC and transactions): done and approved.** `aegis-mvcc` has `Database` for one node, and
+  `Snapshot` and `LockTable` for the shards of M5. `aegis-sim` has `check_serial_order`, the checker
+  for transactions.
+- **M3 (deterministic simulator): done, awaiting the user's review.** `aegis-env` has `Process`, the
+  interface of a node. `aegis-sim` has `Simulation`, `Faults`, `History::check` (linearizability)
+  and `run_seeds`. Its guinea pig is a quorum register in `crates/aegis-sim/tests/register`.
+- **Next: M4, Raft** (`aegis-raft`, and the `tokio` driver). Do not start it without a go-ahead.
 
 Useful to know later:
 
+- M4: check `RA-1` to `RA-9` in the callback of `Simulation::run_for`, which runs after every event.
+- M4: every written value must be unique, or the linearizability checker gives up more often.
+- M4: `Faults::max_down` is strict. With fewer than half of the servers down, Raft must make progress.
+- M4: to share one fsync between messages, return a `wake_at` that has passed and sync on `Wake`.
 - M5: `crates/aegis-mvcc/tests/prepared.rs` is a small model of a shard with overlapping commits.
 - M5: garbage collection relies on `TX-3`. Installing a shard snapshot writes old versions after
   new ones, so it must not run at the same time (DESIGN.md section 5.6).
@@ -57,7 +63,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 2. Core crates (all except `aegis-server`) use no external crates in production code.
    Dev-dependencies are fine.
 3. Core crates never touch the real clock, disk, network, threads or randomness, and never use
-   `HashMap` or `HashSet`. They go through `aegis-env`.
+   `HashMap` or `HashSet`. A node is a `Process`: it is given the time and its messages.
 4. Raft and the shard state machine are plain functions from events to effects. `async` is
    allowed only in the transaction coordinator and the SQL executor, and never names `tokio`.
 5. No correctness argument may depend on a clock. Timeouts affect progress only.
@@ -82,4 +88,8 @@ the name in the test that checks it.
   counts what happened and fails if it was too gentle (see `Coverage` in
   `crates/aegis-storage/tests/crash.rs`).
 - Before trusting a new test, plant the bug it should catch and watch it fail. Check that the test
-  you *expected* to fail is the one that did.
+  you *expected* to fail is the one that did. After fixing a bug, take the fix out again and check
+  that the test which found it still does.
+- If a chaos test fails, it prints a command with `AEGIS_SEEDS` that repeats the run with a trace.
+- The hashes in `the_trace_is_the_same_on_every_machine` change with every change of the simulator.
+  Update them then. If nothing was changed, a different hash is a bug.

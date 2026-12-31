@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use aegis_env::{Disk, DiskFile, Rng};
+use aegis_env::{Disk, DiskFile, Rng, hash64};
 
 /// Real disks write whole sectors, so a crash can tear a write at these boundaries.
 const SECTOR: usize = 512;
@@ -50,10 +50,15 @@ struct State {
     /// Directory changes since the last `sync_dir`, oldest first.
     unsynced_changes: Vec<Change>,
     operations: u64,
-    crash_at: Option<u64>,
+    /// See [`SimDisk::digest`].
+    digest: u64,
+    /// The operation that will be interrupted, and by what.
+    stop_at: Option<(u64, Stop)>,
     fail_sync_at: Option<u64>,
+    failed_syncs: u64,
     ignored_syncs: Option<SyncTarget>,
-    crashed: bool,
+    /// Why nothing works at the moment.
+    stopped: Option<Stop>,
     /// Incremented by every restart. Handles from an earlier boot are dead.
     boot: u64,
 }
@@ -78,12 +83,13 @@ struct Inode {
 /// One atomic change of the directory: names that now point elsewhere, or nowhere.
 type Change = Vec<(String, Option<usize>)>;
 
-/// What becomes of an operation when the disk crashes in the middle of it.
-enum Outcome {
-    Normal,
-    /// The operation takes effect, but its caller never finds out.
-    CrashAfter,
-    CrashBefore,
+/// The two ways in which a program can be interrupted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stop {
+    /// The machine loses power, and everything that was not synced is in danger.
+    PowerFailure,
+    /// Only the program dies. The operating system still has everything it wrote.
+    Kill,
 }
 
 impl SimDisk {
@@ -97,10 +103,12 @@ impl SimDisk {
             durable_directory: Directory::new(),
             unsynced_changes: Vec::new(),
             operations: 0,
-            crash_at: None,
+            digest: 0,
+            stop_at: None,
             fail_sync_at: None,
+            failed_syncs: 0,
             ignored_syncs: None,
-            crashed: false,
+            stopped: None,
             boot: 0,
         };
         Self {
@@ -122,26 +130,82 @@ impl SimDisk {
         lock(&self.state).operations
     }
 
-    /// Crashes during the operation with this number. All later operations fail until
-    /// [`restart`](Self::restart).
+    /// Lets the machine lose power during the operation with this number. All later operations
+    /// fail until [`restart`](Self::restart).
     pub fn crash_at(&self, operation: u64) {
-        lock(&self.state).crash_at = Some(operation);
+        self.stop_at(operation, Stop::PowerFailure);
     }
 
-    /// Crashes now, between two operations.
+    /// Lets the machine lose power now, between two operations.
     pub fn crash(&self) {
-        lock(&self.state).crashed = true;
+        self.stop(Stop::PowerFailure);
     }
 
-    /// Whether the disk has crashed and was not restarted yet.
+    /// Kills the program that uses the disk during the operation with this number, while the
+    /// machine keeps running. All later operations fail until [`restart`](Self::restart).
+    ///
+    /// The next program finds everything that this one wrote, because it is still in the page
+    /// cache. But what was not synced is still not durable, and nothing says so.
+    pub fn kill_at(&self, operation: u64) {
+        self.stop_at(operation, Stop::Kill);
+    }
+
+    /// Kills the program that uses the disk now, between two operations.
+    pub fn kill(&self) {
+        self.stop(Stop::Kill);
+    }
+
+    pub(crate) fn stop_at(&self, operation: u64, how: Stop) {
+        lock(&self.state).stop_at = Some((operation, how));
+    }
+
+    pub(crate) fn stop(&self, how: Stop) {
+        let state = &mut *lock(&self.state);
+        // A program that was killed comes to life again, but not before the machine is on.
+        if state.stopped != Some(Stop::PowerFailure) {
+            state.stopped = Some(how);
+        }
+    }
+
+    /// What has happened, if a restart is needed.
+    pub(crate) fn stopped(&self) -> Option<Stop> {
+        lock(&self.state).stopped
+    }
+
+    /// Whether the program works now, and no fault is planned that would stop it.
+    pub(crate) fn is_safe(&self) -> bool {
+        let state = lock(&self.state);
+        state.stopped.is_none() && state.stop_at.is_none() && state.fail_sync_at.is_none()
+    }
+
+    /// Whether the program or the machine has stopped and was not restarted yet.
     #[must_use]
     pub fn is_crashed(&self) -> bool {
-        lock(&self.state).crashed
+        self.stopped().is_some()
     }
 
     /// Makes the first sync at or after the operation with this number fail.
     pub fn fail_sync_at(&self, operation: u64) {
         lock(&self.state).fail_sync_at = Some(operation);
+    }
+
+    /// How many syncs have failed so far.
+    #[must_use]
+    pub fn failed_syncs(&self) -> u64 {
+        lock(&self.state).failed_syncs
+    }
+
+    /// Cancels a planned crash and a planned sync failure.
+    pub fn cancel_faults(&self) {
+        let state = &mut *lock(&self.state);
+        state.stop_at = None;
+        state.fail_sync_at = None;
+    }
+
+    /// A hash of every change so far, including what each crash left behind.
+    #[must_use]
+    pub fn digest(&self) -> u64 {
+        lock(&self.state).digest
     }
 
     /// From now on, reports success for these syncs without doing them.
@@ -166,23 +230,15 @@ impl SimDisk {
         }
     }
 
-    /// Powers the machine on again after a crash, with whatever reached the disk.
+    /// Starts again after a crash, with whatever reached the disk, or after a kill, with
+    /// everything that was written.
     pub fn restart(&self) {
         let state = &mut *lock(&self.state);
-        for inode in &mut state.inodes {
-            tear(inode, &mut state.rng);
-            inode.cached.clone_from(&inode.durable);
-            inode.dirty_from = inode.durable.len();
+        if state.stopped != Some(Stop::Kill) {
+            state.lose_power();
         }
-        // Each directory change survives on its own, not necessarily in order.
-        for change in std::mem::take(&mut state.unsynced_changes) {
-            if state.rng.chance(1, 2) {
-                apply(&mut state.durable_directory, &change);
-            }
-        }
-        state.directory.clone_from(&state.durable_directory);
-        state.crashed = false;
-        state.crash_at = None;
+        state.stopped = None;
+        state.stop_at = None;
         state.fail_sync_at = None;
         state.boot += 1;
     }
@@ -198,7 +254,7 @@ impl Disk for SimDisk {
             return Err(io::Error::from(io::ErrorKind::AlreadyExists));
         }
         let inode = state.inodes.len();
-        state.mutate(|state| {
+        state.mutate(&[b"create", name.as_bytes()], |state| {
             state.inodes.push(Inode {
                 name: name.to_owned(),
                 ..Inode::default()
@@ -219,7 +275,7 @@ impl Disk for SimDisk {
         let state = &mut *lock(&self.state);
         state.check_running()?;
         let inode = state.find(from)?;
-        state.mutate(|state| {
+        state.mutate(&[b"rename", from.as_bytes(), to.as_bytes()], |state| {
             to.clone_into(&mut state.inodes[inode].name);
             state.change_directory(vec![(from.to_owned(), None), (to.to_owned(), Some(inode))]);
         })
@@ -229,7 +285,9 @@ impl Disk for SimDisk {
         let state = &mut *lock(&self.state);
         state.check_running()?;
         state.find(name)?;
-        state.mutate(|state| state.change_directory(vec![(name.to_owned(), None)]))
+        state.mutate(&[b"remove", name.as_bytes()], |state| {
+            state.change_directory(vec![(name.to_owned(), None)]);
+        })
     }
 
     fn list(&self) -> io::Result<Vec<String>> {
@@ -248,9 +306,10 @@ impl Disk for SimDisk {
                     apply(&mut state.durable_directory, &change);
                 }
             }
+            state.record_directory();
             return Err(sync_error());
         }
-        state.mutate(|state| {
+        state.mutate(&[b"sync directory"], |state| {
             if state.ignored_syncs != Some(SyncTarget::Directory) {
                 for change in std::mem::take(&mut state.unsynced_changes) {
                     apply(&mut state.durable_directory, &change);
@@ -273,7 +332,10 @@ impl SimDisk {
 impl DiskFile for SimFile {
     fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
         let state = &mut *self.running()?;
-        state.mutate(|state| state.inodes[self.inode].cached.extend_from_slice(bytes))
+        let inode = self.inode as u64;
+        state.mutate(&[b"append", &inode.to_le_bytes(), bytes], |state| {
+            state.inodes[self.inode].cached.extend_from_slice(bytes);
+        })
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
@@ -299,10 +361,11 @@ impl DiskFile for SimFile {
         let state = &mut *self.running()?;
         if state.sync_fails() {
             state.operations += 1;
-            tear(&mut state.inodes[self.inode], &mut state.rng);
+            state.tear(self.inode);
             return Err(sync_error());
         }
-        state.mutate(|state| {
+        let inode = self.inode as u64;
+        state.mutate(&[b"sync", &inode.to_le_bytes()], |state| {
             let inode = &mut state.inodes[self.inode];
             if let Some(SyncTarget::Files(suffix)) = state.ignored_syncs
                 && inode.name.ends_with(suffix)
@@ -332,10 +395,11 @@ impl SimFile {
 
 impl State {
     fn check_running(&self) -> io::Result<()> {
-        if self.crashed {
-            return Err(io::Error::other("the simulated machine has crashed"));
+        match self.stopped {
+            None => Ok(()),
+            Some(Stop::PowerFailure) => Err(io::Error::other("the simulated machine has crashed")),
+            Some(Stop::Kill) => Err(io::Error::other("the program was killed")),
         }
-        Ok(())
     }
 
     fn find(&self, name: &str) -> io::Result<usize> {
@@ -343,22 +407,58 @@ impl State {
         inode.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, name.to_owned()))
     }
 
-    /// Runs one numbered operation, unless a crash gets in the way.
-    fn mutate(&mut self, operation: impl FnOnce(&mut Self)) -> io::Result<()> {
+    /// Decides what a power failure leaves of the files and the directory.
+    fn lose_power(&mut self) {
+        for i in 0..self.inodes.len() {
+            self.tear(i);
+            let inode = &mut self.inodes[i];
+            inode.cached.clone_from(&inode.durable);
+            inode.dirty_from = inode.durable.len();
+        }
+        // Each directory change survives on its own, not necessarily in order.
+        for change in std::mem::take(&mut self.unsynced_changes) {
+            if self.rng.chance(1, 2) {
+                apply(&mut self.durable_directory, &change);
+            }
+        }
+        self.directory.clone_from(&self.durable_directory);
+        self.record_directory();
+    }
+
+    /// Runs one numbered operation, unless something gets in the way. The description goes
+    /// into the digest.
+    fn mutate(&mut self, description: &[&[u8]], run: impl FnOnce(&mut Self)) -> io::Result<()> {
         self.check_running()?;
-        let outcome = if self.crash_at != Some(self.operations) {
-            Outcome::Normal
-        } else if self.rng.chance(1, 2) {
-            Outcome::CrashAfter
-        } else {
-            Outcome::CrashBefore
-        };
+        self.record(description);
+        self.stopped = self
+            .stop_at
+            .and_then(|(at, how)| (at == self.operations).then_some(how));
         self.operations += 1;
-        self.crashed = !matches!(outcome, Outcome::Normal);
-        if !matches!(outcome, Outcome::CrashBefore) {
-            operation(self);
+        // An interrupted operation may still take effect, without its caller finding out.
+        if self.stopped.is_none() || self.rng.chance(1, 2) {
+            run(self);
         }
         self.check_running()
+    }
+
+    fn record(&mut self, parts: &[&[u8]]) {
+        for part in parts {
+            self.digest = hash64(&[self.digest, hash64(part)].map(u64::to_le_bytes).concat());
+        }
+    }
+
+    fn record_directory(&mut self) {
+        for (name, inode) in self.durable_directory.clone() {
+            self.record(&[name.as_bytes(), &(inode as u64).to_le_bytes()]);
+        }
+    }
+
+    /// Decides what a crash or a failed sync leaves of a file.
+    fn tear(&mut self, inode: usize) {
+        let durable = self.inodes[inode].durable.len();
+        tear(&mut self.inodes[inode], &mut self.rng);
+        let survived = self.inodes[inode].durable[durable..].to_vec();
+        self.record(&[&survived]);
     }
 
     fn change_directory(&mut self, change: Change) {
@@ -368,9 +468,11 @@ impl State {
 
     /// Whether the sync that is about to run should fail. Each request is used up once.
     fn sync_fails(&mut self) -> bool {
-        let fails = !self.crashed && self.fail_sync_at.is_some_and(|at| self.operations >= at);
+        let fails =
+            self.stopped.is_none() && self.fail_sync_at.is_some_and(|at| self.operations >= at);
         if fails {
             self.fail_sync_at = None;
+            self.failed_syncs += 1;
         }
         fails
     }
@@ -534,6 +636,25 @@ mod tests {
         assert_eq!(disk.list().unwrap(), ["a"]);
     }
 
+    /// This is the trap for programs that trust what they find after a restart.
+    #[test]
+    fn a_killed_program_leaves_data_that_looks_fine_but_is_not_durable() {
+        let lost = (0..RUNS).filter(|&seed| {
+            let disk = disk(seed);
+            let written = half_synced_file(&disk);
+            let mut file = disk.open("a").unwrap();
+            disk.kill();
+            assert!(disk.open("a").is_err() && disk.is_crashed());
+            disk.restart();
+            assert!(file.append(b"x").is_err(), "a handle must not survive");
+            assert_eq!(read_file(&disk, "a").unwrap(), written);
+            disk.crash();
+            disk.restart();
+            read_file(&disk, "a").unwrap() != written
+        });
+        assert!(lost.count() as u64 > RUNS / 2);
+    }
+
     #[test]
     fn data_lost_by_a_failed_sync_stays_lost_although_the_next_sync_succeeds() {
         let lost = (0..RUNS).filter(|&seed| {
@@ -578,8 +699,13 @@ mod tests {
             half_synced_file(&disk);
             disk.crash();
             disk.restart();
-            read_file(&disk, "a").unwrap()
+            (read_file(&disk, "a").unwrap(), disk.digest())
         };
         assert!((0..RUNS).all(|seed| run(seed) == run(seed)));
+        let digests: std::collections::BTreeSet<u64> = (0..RUNS).map(|seed| run(seed).1).collect();
+        assert!(
+            digests.len() as u64 > RUNS / 4,
+            "crashes must show in the digest"
+        );
     }
 }

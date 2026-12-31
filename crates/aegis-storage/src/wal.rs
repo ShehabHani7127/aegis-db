@@ -14,6 +14,9 @@ const MAGIC: &[u8; 8] = b"AEGISWAL";
 const VERSION: u32 = 1;
 const RECORD_HEADER_LEN: usize = 24;
 
+/// A segment that is being written again by recovery.
+pub(crate) const TEMPORARY_NAME: &str = "wal.tmp";
+
 pub(crate) fn file_name(id: u64) -> String {
     format!("{id:016x}.wal")
 }
@@ -60,6 +63,15 @@ impl<F: DiskFile> SegmentWriter<F> {
     pub(crate) fn sync(&mut self) -> io::Result<()> {
         self.file.sync()
     }
+}
+
+/// Replaces a segment by a copy of what is valid in it. The copy is durable, but the change of
+/// the directory is not yet.
+pub(crate) fn rewrite_segment<D: Disk>(disk: &D, id: u64, valid: &[u8]) -> io::Result<()> {
+    let mut file = disk.create(TEMPORARY_NAME)?;
+    file.append(valid)?;
+    file.sync()?;
+    disk.rename(TEMPORARY_NAME, &file_name(id))
 }
 
 fn encode_header(id: u64, salt: u32, first_seq: u64) -> Vec<u8> {

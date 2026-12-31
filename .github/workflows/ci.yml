@@ -34,4 +34,19 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
-  # The deterministic simulation suite becomes a job of its own in M3, when it exists.
+  # `cargo test` above always runs the same seeds. This job runs new ones each time, so the
+  # search for bugs goes on. If a seed fails, the log ends with the command that repeats it.
+  simulation:
+    name: new seeds
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SEEDS: 20000
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - name: Choose the seeds
+        run: |
+          start=$((GITHUB_RUN_ID * 1000000 + GITHUB_RUN_ATTEMPT * 100000))
+          echo "AEGIS_SEEDS=$start..$((start + SEEDS))" | tee -a "$GITHUB_ENV"
+      - run: cargo test --locked -p aegis-sim --test chaos a_correct_store -- --nocapture
