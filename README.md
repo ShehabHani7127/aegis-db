@@ -23,7 +23,7 @@ correct. This approach was made well known by FoundationDB and TigerBeetle.
 
 | | Milestone | Crate | Status |
 |---|---|---|---|
-| M0 | Design and workspace | all | Written, first CI run pending |
+| M0 | Design and workspace | all | Done |
 | M1 | LSM storage engine | `aegis-storage` | Not started |
 | M2 | MVCC and serializable transactions | `aegis-mvcc` | Not started |
 | M3 | Deterministic simulator, linearizability checker | `aegis-sim` | Not started |

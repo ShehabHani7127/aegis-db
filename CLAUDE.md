@@ -7,9 +7,8 @@ project of a first-year CS student who must be able to defend every part in inte
 
 ## Current status
 
-- **M0 (design and workspace): written, not finished.** All local checks pass on Linux. Still to
-  do: push, see CI green on all three systems, then set M0 to "Done" here and in `README.md`, and
-  get the user's approval. There is no database code.
+- **M0 (design and workspace): done.** CI is green on Linux, macOS and Windows. The user has not
+  yet approved the design decisions below. There is no database code.
 - **Next: M1, the storage engine** (`aegis-storage`). Do not start it without a go-ahead.
 
 Decisions the user has been asked to confirm (DESIGN.md section 14): the extra crate
