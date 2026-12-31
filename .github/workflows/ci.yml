@@ -29,6 +29,8 @@ jobs:
       - run: rustup toolchain install
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # Without the tests, and so without the feature `planted-bugs`: this is what is shipped.
+      - run: cargo clippy --workspace --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: cargo doc --workspace --no-deps --locked
         env:
@@ -37,9 +39,17 @@ jobs:
   # `cargo test` above always runs the same seeds. This job runs new ones each time, so the
   # search for bugs goes on. If a seed fails, the log ends with the command that repeats it.
   simulation:
-    name: new seeds
+    name: new seeds (${{ matrix.package }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - package: aegis-sim
+            test: a_correct_store
+          - package: aegis-cluster
+            test: a_correct_cluster
     env:
       SEEDS: 20000
     steps:
@@ -49,4 +59,4 @@ jobs:
         run: |
           start=$((GITHUB_RUN_ID * 1000000 + GITHUB_RUN_ATTEMPT * 100000))
           echo "AEGIS_SEEDS=$start..$((start + SEEDS))" | tee -a "$GITHUB_ENV"
-      - run: cargo test --locked -p aegis-sim --test chaos a_correct_store -- --nocapture
+      - run: cargo test --locked -p ${{ matrix.package }} --test chaos ${{ matrix.test }} -- --nocapture

@@ -3,10 +3,10 @@
 
 use aegis_env::{Disk, DiskFile, read_file};
 
-use crate::codec::{Reader, put_prefixed};
 use crate::crc::crc32c;
 use crate::table::TableMeta;
 use crate::{Error, Result};
+use aegis_env::codec::{Reader, put_prefixed};
 
 pub(crate) const FILE_NAME: &str = "MANIFEST";
 pub(crate) const TEMPORARY_NAME: &str = "MANIFEST.tmp";

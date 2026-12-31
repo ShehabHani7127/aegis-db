@@ -1,6 +1,6 @@
-use crate::codec::Reader;
 use crate::entry::{decode_operation, encode_operation};
 use crate::{Error, Result};
+use aegis_env::codec::Reader;
 
 /// The longest supported key, in bytes.
 pub const MAX_KEY_LEN: usize = 64 * 1024;

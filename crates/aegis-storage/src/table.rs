@@ -7,10 +7,10 @@ use aegis_env::{Disk, DiskFile};
 
 use crate::block::{Block, BlockBuilder};
 use crate::bloom::Bloom;
-use crate::codec::{Reader, put_prefixed};
 use crate::crc::crc32c;
 use crate::entry::{Entry, decode_entry, decode_key, encode_entry};
 use crate::{Error, Options, Result};
+use aegis_env::codec::{Reader, put_prefixed};
 
 const FOOTER_LEN: usize = 64;
 const MAGIC: &[u8; 8] = b"AEGISSST";

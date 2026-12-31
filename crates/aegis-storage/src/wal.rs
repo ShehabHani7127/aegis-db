@@ -5,9 +5,9 @@ use std::io;
 
 use aegis_env::{Disk, DiskFile};
 
-use crate::codec::Reader;
 use crate::crc::crc32c;
 use crate::{Error, Result, WriteBatch};
+use aegis_env::codec::Reader;
 
 pub(crate) const HEADER_LEN: usize = 36;
 const MAGIC: &[u8; 8] = b"AEGISWAL";

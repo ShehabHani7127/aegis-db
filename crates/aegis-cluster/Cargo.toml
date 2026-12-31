@@ -11,3 +11,10 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+aegis-env.workspace = true
+aegis-raft.workspace = true
+aegis-storage.workspace = true
+
+[dev-dependencies]
+aegis-raft = { workspace = true, features = ["planted-bugs"] }
+aegis-sim.workspace = true

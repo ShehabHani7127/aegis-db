@@ -485,3 +485,144 @@ The other five showed gaps in our tests, and are caught now.
    failure alone would lead you to expect? How does recovery protect itself? [4.4]
 5. Your simulator ran 10,000 seeds and found nothing. How do you convince somebody that this means
    something? [9.7]
+
+---
+
+## M4: Raft consensus
+
+### What was built
+
+Until now, a broken disk meant that the data was gone. Now several machines keep the same data, and
+the group goes on as long as more than half of them are alive. The hard part is not copying. It is
+**agreeing**: which command comes first, and which ones really count, while machines crash and
+messages get lost.
+
+There are three pieces:
+
+| Piece | Where | Its job |
+|---|---|---|
+| `Raft` | `aegis-raft` | The algorithm. It decides, but touches neither disk nor network |
+| `Replica` | `aegis-cluster` | Does what `Raft` says, with our storage engine |
+| `Node` | `aegis-server` | Runs a program on a real machine, with TCP and a real clock |
+
+A good order for reading the code: `log.rs` and `message.rs` in `aegis-raft`, then `raft.rs`, then
+`replica.rs`. After that, `tests/scenarios.rs` tells the famous problem cases one by one.
+
+### Raft in five minutes
+
+All machines keep a list of commands, the **log**. If two machines execute the same list from the
+start, they end up in the same state. So the only question is how to get the same list everywhere.
+
+1. **One machine is the leader.** Clients send their commands to it. It adds them to its log and
+   sends them to the others.
+2. **A command counts when a majority has it on disk.** Then it is *committed*, and the client gets
+   its answer.
+3. **If the leader goes silent, the others elect a new one.** Each election has a number, the
+   *term*. Each machine has one vote per term.
+4. **Nobody votes for a machine whose log is behind its own.**
+
+Why is nothing ever lost? Because **any two majorities share a member**. A committed command is on a
+majority. A new leader has votes from a majority. So at least one voter has the command, and by rule
+4 this voter chooses only somebody who has it too. Almost everything in Raft follows from this one
+thought.
+
+### Why it was built that way
+
+**The order is a list, not a habit.** A machine that says "you have my vote" and forgets this in a
+crash may vote twice, and then there are two leaders. So everything must be on disk *before* the
+message leaves. `Raft` returns an `Output`: first what to write, then what to send, then what to
+execute. Whoever goes through it from top to bottom cannot get it wrong.
+
+**The leader has to ask before it reads.** A leader that was cut off does not know that there is a
+new one. If it answered from its own state, clients could see old data. So it first asks the others
+"do you still follow me?", and a majority has to say yes. One question can serve many reads.
+
+**Clients number their commands.** A client that gets no answer asks again. But the first try may
+have worked, and then the command would be executed twice. So the state remembers the last command of
+each client. If the same number comes again, it only repeats the answer.
+
+**Two worlds, one program.** The simulator and `Node` run exactly the same servers. In one test,
+three real servers talk over TCP while their leaders are killed. It worked the first time it ran,
+because the simulator had already gone through far worse.
+
+### The hardest bug: a number that meant two things
+
+When the leader asks "do you still follow me?", it numbers the question, and the answer repeats the
+number. In our first version, this could go wrong:
+
+1. A leader asks question 5 in term 1. The message is slow.
+2. The leader loses its position, and later wins again, in term 3. It counts from 1 again.
+3. Now the old question 5 arrives somewhere. The receiver says "you are outdated, it is term 3", and
+   politely repeats the number 5.
+4. The leader is in term 3, sees an answer from term 3 to question 5, and counts it. But its own
+   question 5 of term 3 was never answered. A read could be allowed that should have waited.
+
+No test had found it, because nothing had run yet. It showed up when we read the code again and asked
+for every message: *what exactly does this number promise, and who could misunderstand it?* Now
+such an answer contains no number at all, and a test plays through the whole story.
+
+### The test that lied to us
+
+Our tests plant bugs on purpose, to see whether the chaos finds them. At one point all of them were
+found. That was great, until we saw that four different bugs had been found by the *same* seed, with
+the same message: "server 1 is behind".
+
+We ran this seed without any bug, and it failed too! The test had stopped a moment too early, while
+the last command was still on its way. So it was the test that was wrong, not Raft, and those four
+bugs had not been found at all.
+
+Now a planted bug counts only if it is found with a seed that the correct program passes. Then the
+real work began, because each hidden bug showed something that our chaos was missing:
+
+- **Nobody attacked the leader.** Random accidents rarely hit the right machine. Now half of the runs
+  have a hunter that goes after the leader.
+- **One safety net hid another.** Reading without asking was never caught, because a leader that was
+  cut off gave up too quickly to do any harm. Now it sometimes stays much longer.
+- **We checked too little.** A follower that forgets a promise does no damage most of the time. Now we
+  compare what the leader believes with what the followers really have, after every event.
+- **One bug cannot be found by chaos at all**, because our own leader never sends the message that
+  triggers it. We thought about it until we could explain why, and wrote that message by hand.
+
+### How do we know that it works?
+
+| What | Result |
+|---|---|
+| Runs with chaos | 2,000 seeds. No rule broken, and every history is linearizable |
+| What happened in them | 9,325 elected leaders, 109,116 committed entries, 11,380 partitions, 5,832 power failures, 5,690 kills, 4,545 installed snapshots |
+| Old leaders that did not know about their successor | 499 times |
+| Planted bugs | 14 found with the same seeds, 13 of them by seed 61 or earlier. The slowest needs seed 959 |
+
+These numbers are printed by the chaos test. In addition, we searched 20,000 other seeds once and
+found nothing, and CI tries 20,000 new ones on every push.
+
+We also planted 22 other mistakes by hand, mostly in the code around Raft. 20 were noticed. One of the others only
+made the database slower, by deleting the same entries again and again, and has a test now. The last
+one turned out to change nothing.
+
+What this does not show: how fast it is (that comes in M6), and what happens in networks that we did
+not imagine. Passing seeds are evidence, not proof.
+
+### Words worth knowing
+
+| Word | Meaning |
+|---|---|
+| Term | The number of an election period. A higher one always wins |
+| Majority (quorum) | More than half. Any two of them share a member |
+| Committed | On the disks of a majority, so it can never be lost |
+| No-op | An empty command that a new leader adds first, to be able to commit what came before |
+| Pre-vote | Asking "would I win?" before really starting an election |
+| ReadIndex | Asking the others "am I still the leader?" before a read |
+| Snapshot | The whole state, for a machine that has missed too much |
+
+### Interview questions
+
+1. Why does Raft need a majority, and not just two copies? How many machines may fail in a group of 3,
+   4 or 5, and what does this say about groups with an even number? [6.3]
+2. A command is on three of five machines, but was added in an *earlier* term. Why may the leader not
+   simply call it committed? Draw figure 8 of the Raft paper. [6.3]
+3. A follower votes, crashes, and starts again. What must have been on its disk, and what could happen
+   if it was not? [6.3]
+4. A leader has the newest data in memory. Why can it not answer a read at once? What does ReadIndex
+   do, and why do we not use leases? [6.6]
+5. A client sends "add 10 to my account" and gets no answer. What should it do, and what must the
+   database do so that nobody gets 20? [6.8]

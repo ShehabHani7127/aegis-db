@@ -14,6 +14,7 @@
 //!
 //! See `DESIGN.md` section 3 for the crate layering and section 9 for the simulator.
 
+pub mod codec;
 mod disk;
 mod hash;
 mod process;

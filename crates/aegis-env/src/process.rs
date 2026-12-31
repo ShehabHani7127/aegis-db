@@ -127,6 +127,12 @@ impl Outbox {
         }
     }
 
+    /// The messages so far, in the order in which they were sent.
+    #[must_use]
+    pub fn messages(&self) -> &[(NodeId, Vec<u8>)] {
+        &self.messages
+    }
+
     /// Returns the messages in the order in which they were sent, and the notes.
     #[must_use]
     pub fn into_parts(self) -> (Vec<(NodeId, Vec<u8>)>, Vec<String>) {

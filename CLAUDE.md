@@ -15,17 +15,27 @@ project of a first-year CS student who must be able to defend every part in inte
 - **M2 (MVCC and transactions): done and approved.** `aegis-mvcc` has `Database` for one node, and
   `Snapshot` and `LockTable` for the shards of M5. `aegis-sim` has `check_serial_order`, the checker
   for transactions.
-- **M3 (deterministic simulator): done, awaiting the user's review.** `aegis-env` has `Process`, the
+- **M3 (deterministic simulator): done and approved.** `aegis-env` has `Process`, the
   interface of a node. `aegis-sim` has `Simulation`, `Faults`, `History::check` (linearizability)
   and `run_seeds`. Its guinea pig is a quorum register in `crates/aegis-sim/tests/register`.
-- **Next: M4, Raft** (`aegis-raft`, and the `tokio` driver). Do not start it without a go-ahead.
+- **M4 (Raft): done, awaiting the user's review.** `aegis-raft` is the pure algorithm.
+  `aegis-cluster` has `Replica`, which runs it on the storage engine for any `StateMachine`.
+  `aegis-server` has `Node`, the `tokio` driver. `crates/aegis-cluster/tests/kv` is a test store with
+  clients. The simulator and the real driver run the same code of it.
+- **Next: M5, shards and two-phase commit** (`aegis-cluster`). Do not start it without a go-ahead.
 
 Useful to know later:
 
-- M4: check `RA-1` to `RA-9` in the callback of `Simulation::run_for`, which runs after every event.
-- M4: every written value must be unique, or the linearizability checker gives up more often.
-- M4: `Faults::max_down` is strict. With fewer than half of the servers down, Raft must make progress.
-- M4: to share one fsync between messages, return a `wake_at` that has passed and sync on `Wake`.
+- `crates/aegis-cluster/tests/rules` checks `RA-1` to `RA-9` after every event. M5 can reuse it for
+  each group.
+- Every written value must be unique, or the linearizability checker gives up more often.
+- Look for planted bugs only with seeds that the correct program passes (`SEEDS` in the chaos test).
+- The feature `planted-bugs` of `aegis-raft` is for tests. The architecture test keeps it out of
+  production code.
+- `Config::leader_timeout` is separate from the election timeout, because a leader that steps down
+  early hides bugs in reads.
+- M5: a node will run several replicas on one engine. Each `Replica::work` does its own fsync now. To
+  share it, collect their writes in one batch.
 - M5: `crates/aegis-mvcc/tests/prepared.rs` is a small model of a shard with overlapping commits.
 - M5: garbage collection relies on `TX-3`. Installing a shard snapshot writes old versions after
   new ones, so it must not run at the same time (DESIGN.md section 5.6).
@@ -91,5 +101,6 @@ the name in the test that checks it.
   you *expected* to fail is the one that did. After fixing a bug, take the fix out again and check
   that the test which found it still does.
 - If a chaos test fails, it prints a command with `AEGIS_SEEDS` that repeats the run with a trace.
-- The hashes in `the_trace_is_the_same_on_every_machine` change with every change of the simulator.
-  Update them then. If nothing was changed, a different hash is a bug.
+- The hashes in the two tests `the_trace_is_the_same_on_every_machine` change with every change of
+  the simulator, and the one in `aegis-cluster` also with Raft and the storage engine. Update them
+  then. If nothing was changed, a different hash is a bug.

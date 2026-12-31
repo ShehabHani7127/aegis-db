@@ -1,6 +1,6 @@
 //! One version of one key.
 
-use crate::codec::{Reader, put_prefixed};
+use aegis_env::codec::{Reader, put_prefixed};
 
 const PUT: u8 = 1;
 const DELETE: u8 = 2;

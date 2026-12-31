@@ -21,6 +21,9 @@ const EDGE_CRATE: &str = "aegis-server";
 /// The simulator: every crate may test with it, no crate may ship it.
 const SIMULATOR: &str = "aegis-sim";
 
+/// The feature that lets tests switch off safety rules. No crate may ship it.
+const PLANTED_BUGS: &str = "planted-bugs";
+
 /// Each crate, with the workspace crates that its production code may depend on.
 ///
 /// Changing this table is an architecture change: update `DESIGN.md` section 3 too.
@@ -79,6 +82,17 @@ fn violations(krate: &str, manifest: &str) -> Vec<String> {
         }
     }
 
+    // The feature may exist, and tests may use it, but nothing may switch it on for others.
+    let mut enabled = strings(manifest.get("features").into_iter().flat_map(values));
+    let dependencies = manifest.get("dependencies").into_iter().flat_map(values);
+    enabled.extend(strings(
+        dependencies.filter_map(|spec| spec.get("features")),
+    ));
+    let names_it = |feature: &String| feature.split('/').next_back() == Some(PLANTED_BUGS);
+    if enabled.iter().any(names_it) {
+        found.push(format!("{krate}: production code enables {PLANTED_BUGS}"));
+    }
+
     // Other places a dependency can hide. Core crates have no use for them.
     if krate != EDGE_CRATE {
         for table in ["build-dependencies", "target"] {
@@ -96,6 +110,20 @@ fn violations(krate: &str, manifest: &str) -> Vec<String> {
         found.push(format!("{krate}: does not inherit the workspace lints"));
     }
     found
+}
+
+fn values(table: &Value) -> impl Iterator<Item = &Value> {
+    table
+        .as_table()
+        .into_iter()
+        .flatten()
+        .map(|(_, value)| value)
+}
+
+/// All strings in these lists.
+fn strings<'a>(lists: impl Iterator<Item = &'a Value>) -> Vec<String> {
+    let items = lists.filter_map(Value::as_array).flatten();
+    items.filter_map(Value::as_str).map(str::to_owned).collect()
 }
 
 /// The real package names in a dependency table, seeing through `package = "..."` renames.
@@ -247,6 +275,31 @@ fn rejects_dependencies_hidden_in_other_tables() {
         "[target.'cfg(unix)'.dependencies]\nlibc = '1'",
     );
     assert_eq!(found, ["aegis-raft: core crate has a [target] table"]);
+}
+
+#[test]
+fn rejects_planted_bugs_in_production() {
+    let expected = |krate: &str| vec![format!("{krate}: production code enables planted-bugs")];
+    let manifest = "
+        [dependencies]
+        aegis-raft = { workspace = true, features = ['planted-bugs'] }
+    ";
+    assert_eq!(check("aegis-cluster", manifest), expected("aegis-cluster"));
+    for features in [
+        "default = ['planted-bugs']",
+        "chaos = ['aegis-raft/planted-bugs']",
+    ] {
+        let found = check("aegis-cluster", &format!("[features]\n{features}"));
+        assert_eq!(found, expected("aegis-cluster"));
+    }
+
+    let fine = "
+        [features]
+        planted-bugs = []
+        [dev-dependencies]
+        aegis-raft = { workspace = true, features = ['planted-bugs'] }
+    ";
+    assert_eq!(check("aegis-cluster", fine), Vec::<String>::new());
 }
 
 #[test]

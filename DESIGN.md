@@ -3,7 +3,7 @@
 This document says what AegisDB is, how each part works, and why it is built that way.
 It was written in milestone M0, before any database code. When an implementation shows
 that something here is wrong, the document changes in the same commit as the code. Sections
-4 and 5 describe what was built in M1 and M2. The later sections are still plans.
+3 to 6 and 9 describe what was built in M1 to M4. The other sections are still plans.
 
 Rules that the code must never break have short names, such as `ST-1` or `TP-3`. Tests
 refer to them by name, so you can go from a failing test to the reason behind it.
@@ -127,7 +127,8 @@ flowchart BT
 
 - a crate depends on something its layer does not allow,
 - production code depends on the simulator,
-- a core crate (any crate except `aegis-server`) uses an external crate, or
+- a core crate (any crate except `aegis-server`) uses an external crate,
+- production code switches on `planted-bugs`, the feature that lets tests break safety rules, or
 - a crate other than `aegis-server` lifts the determinism bans of section 9.2.
 
 **Why `aegis-env` exists.** The storage engine needs a disk interface in M1. The simulator
@@ -155,7 +156,7 @@ impl Outbox { fn send(&mut self, to: NodeId, bytes: Vec<u8>); }
 This style is called *sans-I/O*. A small loop around the program, the **driver**, delivers the
 messages, keeps the time and wakes the program when it asks for it. There are two drivers: one
 in `aegis-sim`, which owns fake time and a fake network, and one in `aegis-server`, built on
-`tokio` (M4). The program cannot tell which one it is running on.
+`tokio` (section 3.5). The program cannot tell which one it is running on.
 
 Three rules belong to this interface:
 
@@ -166,14 +167,31 @@ Three rules belong to this interface:
 - **A wake-up time that has passed means "as soon as you have nothing else for me"**. A program
   can use this to collect several messages and make them durable with one fsync.
 
-Raft and the shard state machine go one step further. They do not even use the disk, but say
-what should be stored. The program around them does it, and tells them when it is done:
+Raft goes one step further. It does not even use the disk, but says what should be stored and in
+which order (the shard state machine of M5 will do the same):
 
 ```rust
-// Sketch, to be decided in M4.
-enum Input  { Tick, Message { from: NodeId, message: Message }, Persisted { upto: LogIndex } }
-enum Effect { Persist(Entries), Send { to: NodeId, message: Message }, Apply(Entries) }
+impl Raft {
+    fn tick(&mut self, now: Time);
+    fn receive(&mut self, now: Time, from: NodeId, message: Message);
+    fn propose(&mut self, command: &[u8]) -> Result<Position, Refused>;
+    fn read(&mut self, number: u64) -> Result<(), Refused>;
+    /// What to do now. Calling it again means that all of this is done, and durable.
+    fn take_output(&mut self) -> Option<Output>;
+}
+struct Output {                       // to be carried out from top to bottom
+    write: Write,                     // vote, log entries, snapshot, and whether to sync
+    messages: Vec<(NodeId, Message)>, // only after the write is durable (RA-6)
+    committed: Vec<Entry>,            // apply these
+    reads: Vec<u64>,                  // then these may read
+    failed_reads: Vec<u64>,
+    wants_snapshot: bool,             // for a follower that is far behind
+}
 ```
+
+A `Replica` in `aegis-cluster` carries this out on the storage engine. The order of the fields is
+the safety rule. An earlier sketch had single effects and a separate "this is stored now" event,
+which left it to the caller to get the order right.
 
 The usual alternative is to write everything as `async` code on `tokio` and replace the
 runtime in tests. That is harder to control: task scheduling, timers and socket behaviour
@@ -230,6 +248,26 @@ trait Rpc { async fn call(&self, to: NodeId, request: Request) -> Result<Respons
 An `async fn` compiles to a state machine that does nothing until it is polled. So a small
 `Process` can own it and poll it when an answer arrives. That is deterministic, and the
 simulator needs no changes for it.
+
+### 3.5 The real driver
+
+`Node` in `aegis-server` runs a `Process` on a real machine.
+
+- **The program has a thread of its own**, because it waits for its disk. The connections are
+  `tokio` tasks on other threads, so an fsync never holds up the network.
+- **Messages that are waiting go before a wake-up that is due**, but at most 256 in a row. This is
+  what makes several messages share one fsync. A unit test checks both halves of the rule.
+- **Queues are bounded, and a full one loses messages.** Programs have to live with lost messages
+  anyway. Waiting for one slow receiver would punish all the others.
+- **There is one connection per direction.** If it breaks, the sender opens a new one, after a
+  pause that grows from 10 ms to 1 s. Whatever is sent during the pause is lost.
+- **Stopping a node is like `kill -9`.** The program is not told, so there is no clean way to stop
+  that would be tested less than a crash.
+
+A connection starts with a *hello*: the bytes `AEGS`, a version, the number of the cluster, the
+sender and the receiver. A node accepts only messages from its own cluster, from a node it knows,
+and to itself. Then each message follows its length (`u32`) and a 64-bit checksum. TCP has a
+checksum too, but with 16 bits it misses some damage.
 
 ---
 
@@ -697,7 +735,8 @@ snapshot in M5 breaks that rule, and will have to keep garbage collection away u
 Raft keeps identical copies of a log on several nodes. If every node applies the same log to
 the same starting state with deterministic code, every node ends up in the same state. The
 implementation follows the Raft paper, plus four additions from Ongaro's thesis: pre-vote,
-check-quorum, a no-op entry at the start of each term, and ReadIndex.
+check-quorum, a no-op entry at the start of each term, and ReadIndex. `aegis-raft` contains the
+algorithm, and `Replica` in `aegis-cluster` connects it to the storage engine.
 
 ### 6.1 Roles
 
@@ -715,8 +754,11 @@ stateDiagram-v2
 
 **Pre-vote** asks "would you vote for me?" before raising the term. Without it, a node that
 was cut off keeps raising its term, and disrupts a healthy leader when it reconnects.
-**Check-quorum** makes a leader step down when it has not heard from a majority within an
-election timeout.
+A node also says no if it has heard from a leader recently.
+
+**Check-quorum** makes a leader step down when it has not heard from a majority for a while
+(`leader_timeout`). Then its clients look for another one. This only helps with progress. An old
+leader that stays is harmless, because it can neither commit nor read.
 
 ### 6.2 State
 
@@ -728,6 +770,8 @@ election timeout.
 | `commit_index` | Memory, relearned after a restart | The highest entry known to be on a majority |
 | `applied_index` | Disk, in the same batch as the applied data | Where to resume applying |
 | `next_index[]`, `match_index[]` | Leader's memory | Replication progress of each follower |
+
+The part of the log that was not discarded yet is also in memory, for fast access.
 
 ### 6.3 Safety invariants
 
@@ -779,11 +823,19 @@ applied. Section 13 lists this as a known cost.
 
 ### 6.5 Snapshots
 
-When a replica's log grows past a limit, the replica records its `applied_index` as the
-snapshot point and deletes older entries. The state at that point is already in the engine,
-so no separate file is needed. A follower that has fallen behind the snapshot point receives
-the shard's key range, read from one frozen read view, and installs it as one atomic batch.
-A shard therefore has to fit in memory while it is being transferred.
+When a replica's log grows past a limit, it discards entries from the start until half of the limit
+is left, but only entries that it has applied. The state is already in the engine, so no separate
+file is needed. The position of the last discarded entry is the new *base* of the log.
+
+A follower that needs older entries gets the whole state instead. The leader reads it from one
+frozen read view and sends it in parts, each after the answer to the one before. The follower
+collects the parts in memory and installs them as one atomic batch, together with the new base and
+`applied_index`. If its own log contains the position of the snapshot, it keeps what comes after,
+because it may have promised to have it. If not, it discards its whole log. A shard therefore has
+to fit in memory while it is being transferred.
+
+If entries cannot be committed, they cannot be discarded either. A leader whose log has grown to
+four times the limit accepts no more commands (`Refused::Busy`).
 
 ### 6.6 Linearizable reads
 
@@ -795,6 +847,40 @@ out of date.
 
 Leader leases would save that round trip, but they depend on clocks behaving. AegisDB
 promises to be safe no matter what clocks do, so it does not use them.
+
+**Rounds.** Many reads can share a round. The leader numbers its rounds of heartbeats, and every
+answer repeats the number. A read that arrives now waits for a round that starts later. There is
+one trap: a new leader starts to count at 1 again, so an answer from an earlier term must not repeat
+a number. Such answers use a message of their own (`Outdated`) that contains nothing but the new
+term. The test `a_round_of_an_earlier_term_confirms_nothing` shows what would go wrong.
+
+### 6.7 Bringing followers up to date
+
+A new leader does not know where the logs of its followers begin to differ. For each one it is in
+one of three modes:
+
+| Mode | When | What it sends |
+|---|---|---|
+| Probe | The two logs may differ | One message at a time |
+| Stream | They are known to be the same so far | New entries, without waiting for answers |
+| Snapshot | The follower needs entries that are gone | Parts of the state |
+
+If a follower refuses, its answer contains a hint: its last entry that is not after the place where
+the leader tried. The leader looks for its own last entry that is not after the hint, and tries
+there. So each message skips a whole term, not just one entry. By log matching (`RA-3`), the leader
+never goes back further than necessary.
+
+### 6.8 What a client learns
+
+A command that was proposed ends in one of three ways: **done**, with the answer of the state
+machine, **failed**, if another entry was committed in its place, or **unknown**, for example if the
+leader was replaced. A client that gets no answer has to ask again, and then a command can be in
+the log twice.
+
+So the state machine has to recognise repeated commands. Each client numbers its commands, and the
+state contains the last number and the last answer for each client. Because this is part of the
+replicated state, it survives a change of the leader. The test store in
+`crates/aegis-cluster/tests/kv` does this. In M5, transaction ids will do the same job.
 
 ---
 
@@ -819,6 +905,7 @@ The first byte of an engine key says what it is. The next four are the shard id,
 
 | Prefix | Rest of the key | Value |
 |---|---|---|
+| `00` format | nothing, not even a shard id | The version of this layout |
 | `01` data | escaped user key, inverted `commit_ts` | A committed version, or a delete marker |
 | `02` lock | escaped user key | Write lock: transaction id and the new value |
 | `03` participant | transaction id | Prepared (with its read set and coordinator shard) or Finished |
@@ -1051,7 +1138,8 @@ event. When a program returns an error although nothing was done to its disk, th
 
 M3 tests the simulator with a small replicated store, because Raft does not exist yet
 (`crates/aegis-sim/tests/register`). It is the quorum register of Attiya, Bar-Noy and Dolev, which
-is linearizable without any consensus, but can only read and write.
+is linearizable without any consensus, but can only read and write. From M4 on, the same simulator
+runs Raft with the real storage engine (`crates/aegis-cluster/tests/chaos.rs`).
 
 ### 9.2 Determinism rules
 
@@ -1096,6 +1184,10 @@ gives the others a random strength. The workload varies too. If everything went 
 time, one fault would hide the bugs that another one reveals: in a network that is always split,
 nobody gets far enough to be hurt by a disk. This is known as *swarm testing* (Groce et al., 2012).
 
+**Hunting the leader.** Random faults rarely hit the right server at the right moment. In half of the
+runs with Raft, somebody looks for the leader again and again, and then cuts it off, turns it off or
+kills it.
+
 **After the storm, calm.** Each run ends with a time without faults. Then everything has to work
 again, and a new client reads all keys one last time. This catches programs that are safe only
 because they are stuck, and writes that were lost without anybody noticing.
@@ -1128,10 +1220,14 @@ best if every written value is unique, so the workloads make sure of that:
 
 - If only one call can have written a value, and somebody saw it, then that call took effect before
   the observation ended. So it has a latest possible end after all.
-- If nobody saw the value, the call can be left out, because it explains nothing. The one exception
-  is a history with a failed `CompareAndSet`, which an unseen write may explain.
+- If nobody saw the value, the call can be left out, because it explains nothing.
 
-Both are exact, not approximations. A test compares the checker with a simple brute-force version
+For the second step, every answer has to say exactly what was seen. A failed `CompareAndSet` that
+only says "it was something else" could be explained by any unseen write. In M4, ten of the first
+200 runs ended as unknown for this reason. So a failed one now returns the value it found, as in
+etcd. This makes the check both stricter and cheaper.
+
+Both steps are exact, not approximations. A test compares the checker with a simple brute-force version
 on 60,000 small histories, half of them with values that are not unique. The effect is large: of
 1,500 correct runs of the store from section 9.1, 70 end as unknown without these steps, and none
 with them.
@@ -1169,13 +1265,22 @@ transaction id once the faults have stopped.
 
 - **Planted bugs.** Test-only switches turn real safety rules off. The suite must catch every one
   of them within a fixed number of seeds. The store of M3 has ten, for example sending a
-  confirmation before the fsync, counting a duplicate answer twice, or trusting the clock. The
-  database will have its own, such as skipping an fsync before voting, committing entries of an
-  older term by counting (`RA-8`), taking no read locks in `Prepare`, or forgetting finished
-  transactions too early.
+  confirmation before the fsync, counting a duplicate answer twice, or trusting the clock. Raft has
+  14 (`crates/aegis-raft/src/bug.rs`), such as voting twice, or committing entries of an older term
+  by counting (`RA-8`). M5 will add more, such as taking no read locks in `Prepare`, or forgetting
+  finished transactions too early.
 - **Coverage counters.** Each run counts events such as leader changes, snapshots installed,
   torn records found, and transactions finished by recovery. The suite fails if any of these
   never happened, because then the test was too gentle to prove anything.
+
+Two rules follow from mistakes we made in M4:
+
+- **Planted bugs are searched with the same seeds that the correct program passes.** At first the
+  search went further. Four bugs were then "found" by one seed, at which the test itself was wrong.
+- **One planted Raft bug cannot be found by chaos.** A follower that commits more than the leader has
+  confirmed does harm only if the leader's first message to it has no entries. Ours always has some,
+  and they remove everything wrong. The rule is still needed, because a follower must not rely on
+  how its leader was written. So a test writes that message by hand.
 
 ### 9.8 Reproducing a failure
 
@@ -1186,8 +1291,9 @@ AEGIS_SEEDS=42 cargo test -p aegis-sim --test chaos a_correct_store_survives_eve
 ```
 
 With a range, such as `AEGIS_SEEDS=1000..2000`, the same tests run other seeds than usual. CI uses
-this to try 20,000 new seeds on every push. From M4 on, every seed that ever found a real bug is
-added to a list that is run on every commit.
+this to try 20,000 new seeds on every push, for the store of M3 and for Raft. If a seed ever finds a
+real bug, it goes into a list that is run on every commit. So far there is none: the mistakes that we
+made in Raft without wanting to were found by reading the code again before its first run.
 
 ---
 
@@ -1221,7 +1327,7 @@ the cluster both implement it, so SQL can be tested without a cluster.
 
 ## 11. Server, dashboard and benchmarks
 
-**Network format.** Each TCP frame is `len: u32`, `crc: u32`, then the message. The encoding is
+**Network.** Section 3.5 describes the connections between nodes. The encoding of the messages is
 written by hand, because a serialization library would be an external dependency in core crates.
 
 **Local cluster.** One command starts a control process, which starts 5 node processes. The
@@ -1247,8 +1353,8 @@ only, because an open port that can kill the database should not be reachable fr
 | Data block size | 4 KiB | Data shards | 8 |
 | SSTable target size | 2 MiB | Replicas per data shard | 3 |
 | Level 0 compaction trigger | 4 files | Meta group replicas | 5 |
-| Level 1 size limit | 10 MiB, then 10x per level | Raft heartbeat | 50 ms |
-| Bloom filter | 10 bits per key, 7 probes | Raft election timeout | 300 to 600 ms, random |
+| Level 1 size limit | 10 MiB, then 10x per level | Raft heartbeat | 100 ms |
+| Bloom filter | 10 bits per key, 7 probes | Raft election timeout | 500 to 1000 ms, random |
 
 ---
 
@@ -1260,7 +1366,7 @@ only, because an open port that can kill the database should not be reachable fr
 | M1 Storage | `tests/crash.rs`: random workloads, a crash at **every** disk operation in turn, more crashes during recovery, comparison with a model. The same test must fail when fsyncs are left out. `tests/model.rs`: views stay correct during compaction. `tests/corruption.rs`: a bit flip in every byte of every file. Together they check `ST-1` to `ST-7` |
 | M2 MVCC | `tests/anomalies.rs`: one test per anomaly in section 5.3, including that write skew and phantoms *do* happen under snapshot isolation. `tests/interleavings.rs`: random interleavings with compaction and crashes. A model predicts every read and the outcome of every commit, and the history goes through the check of section 9.5, which must reject histories under snapshot isolation. `tests/prepared.rs`: overlapping commits, with rules left out on purpose. Together they check `TX-1` to `TX-5` |
 | M3 Simulator | `tests/chaos.rs`: the same seed gives the same trace byte for byte, and the same hash on three operating systems. 1,000 seeds with faults find nothing wrong with a correct store, and all ten planted bugs are found. The linearizability checker accepts and rejects known histories, and agrees with brute force on 60,000 small ones |
-| M4 Raft | At least 1,000 seeds with faults, no violation and no unknown. All planted Raft bugs are caught |
+| M4 Raft | `crates/aegis-cluster/tests/chaos.rs`: 2,000 seeds with faults, on the real storage engine. `RA-1` to `RA-9` are checked after every event, and every history is linearizable, none unknown. 14 planted bugs are found with the same seeds, and one with a message written by hand. While a minority crashes, answers keep coming. `crates/aegis-raft/tests/scenarios.rs`: one test per rule, such as figure 8 of the paper. `crates/aegis-server/tests/cluster.rs`: the same programs over TCP with real files, while leaders are killed |
 | M5 Cluster | At least 500 seeds of cross-shard transfers with the total conserved. All planted 2PC bugs are caught |
 | M6 SQL and benchmarks | Parser and executor tests. One script regenerates every table in `results/` |
 | M7 Dashboard and report | A fresh clone starts a 5-node cluster and the dashboard with one command |
@@ -1278,6 +1384,15 @@ These are accepted from the start and will be repeated in `REPORT.md`:
   cannot be replaced safely, because it would forget the votes it has cast.
 - **Corruption of the last fsynced batch** looks like a torn write (section 4.4). On that node
   it goes unnoticed. If the same data were lost on a majority, it would be gone.
+- **The network trusts everybody.** There is no encryption and no password. Whoever can reach the
+  port of a node can pretend to be another node.
+- **A dead machine is noticed late.** If a machine vanishes without closing its connections, or a
+  cable is cut, TCP may take minutes to try again after the repair. Until then, messages in that
+  direction are lost.
+- **A leader waits for its own fsync before it sends new entries.** Doing both at once is safe and
+  would make commands faster, but then the order in section 3.2 would no longer be a simple list.
+- **The recent log is in memory**, up to 16 MiB for each replica, or 64 MiB if nothing can be
+  committed.
 - **Every synced write does its own fsync.** Writers wait in line for the log. Sharing one fsync
   between several waiting writers (group commit) is left for later, if benchmarks show the need.
 - **One background job at a time.** A flush has to wait for a running compaction, and a write
@@ -1332,6 +1447,11 @@ These are accepted from the start and will be repeated in `REPORT.md`:
 | Decision record in a Raft group | Coordinator's local log | A dead coordinator cannot block a transaction |
 | Hash sharding | Range sharding | Even load without splitting and moving shards |
 | ReadIndex | Leader leases | Leases depend on clocks |
+| One ordered `Output` from Raft | Single effects, and an event when something is stored | The safe order is part of the type. Costs some speed (section 13) |
+| Snapshots are sent from the live state | Snapshot files | Nothing to create, and nothing to clean up. The state has to fit in memory |
+| Planted bugs behind a Cargo feature | Copies of the code with bugs | The tests run the real code. The architecture test keeps the feature out of production |
+| Full queues lose messages | Wait for the receiver | A slow node cannot slow down the others |
+| One thread per program | Run programs on the threads of `tokio` | An fsync would stop all connections on that thread |
 | Pinned Rust version | `stable` | Lints and builds do not change on their own |
 
 ---
@@ -1354,6 +1474,8 @@ These are accepted from the start and will be repeated in `REPORT.md`:
   2017. The Porcupine checker builds on it.
 - H. Attiya, A. Bar-Noy, D. Dolev. *Sharing Memory Robustly in Message-Passing Systems.* Journal
   of the ACM, 1995. The quorum register that tests the simulator.
+- H. Howard, R. Abraham. *Raft does not Guarantee Liveness in the face of Network Faults.* 2020.
+  Why pre-vote and check-quorum belong together.
 - A. Groce et al. *Swarm Testing.* ISSTA 2012. Why each run should leave out some faults.
 - R. Alagappan et al. *Protocol-Aware Recovery for Consensus-Based Storage.* FAST 2018.
   Corruption versus crashes in replicated logs.

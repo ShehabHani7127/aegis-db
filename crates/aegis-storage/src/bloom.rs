@@ -1,6 +1,6 @@
 //! Bloom filters: a small set of bits that can say "this key is certainly not here".
 
-use crate::codec::Reader;
+use aegis_env::codec::Reader;
 
 /// More probes than this cost time without making the filter better.
 const MAX_PROBES: u32 = 30;

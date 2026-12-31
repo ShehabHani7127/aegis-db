@@ -26,12 +26,12 @@ pub enum Call {
 /// What the store answered.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reply {
-    /// The answer to [`Call::Get`].
+    /// This is the current value. The answer to [`Call::Get`], and to [`Call::CompareAndSet`]
+    /// if the value was not as expected.
     Value(Value),
-    /// The answer to [`Call::Put`].
+    /// The value was set. The answer to [`Call::Put`], and to [`Call::CompareAndSet`] if the
+    /// value was as expected.
     Done,
-    /// The answer to [`Call::CompareAndSet`]: whether the value was replaced.
-    Swapped(bool),
 }
 
 /// Identifies a call within a [`History`].
@@ -107,7 +107,7 @@ impl History {
             (&record.call, &reply),
             (Call::Get, Reply::Value(_))
                 | (Call::Put(_), Reply::Done)
-                | (Call::CompareAndSet { .. }, Reply::Swapped(_))
+                | (Call::CompareAndSet { .. }, _)
         );
         assert!(fits, "{reply:?} is no answer to {:?}", record.call);
         record.ended = Some((self.moment, reply));
@@ -161,11 +161,15 @@ enum Step {
     Put {
         value: u32,
     },
-    CompareAndSet {
+    /// A replacement that took place, if it was placed at all.
+    Swap {
         expected: u32,
         new: u32,
-        /// Unknown if there was no answer.
-        swapped: Option<bool>,
+    },
+    /// A replacement that did not take place.
+    NoSwap {
+        expected: u32,
+        found: u32,
     },
 }
 
@@ -175,14 +179,9 @@ impl Step {
         match self {
             Self::Get { found } => (found == state).then_some(state),
             Self::Put { value } => Some(value),
-            Self::CompareAndSet {
-                expected,
-                new,
-                swapped,
-            } => {
-                let equal = expected == state;
-                let possible = swapped.is_none_or(|swapped| swapped == equal);
-                possible.then_some(if equal { new } else { state })
+            Self::Swap { expected, new } => (expected == state).then_some(new),
+            Self::NoSwap { expected, found } => {
+                (found == state && found != expected).then_some(state)
             }
         }
     }
@@ -245,10 +244,15 @@ impl Search {
                 (Call::Put(value), _) => Step::Put {
                     value: numbers.of(value),
                 },
-                (Call::CompareAndSet { expected, new }, reply) => Step::CompareAndSet {
+                (Call::CompareAndSet { expected, .. }, Some(Reply::Value(found))) => Step::NoSwap {
+                    expected: numbers.of(expected),
+                    found: numbers.of(found),
+                },
+                // Without an answer, it may also have done nothing. This is the same as if it
+                // had never happened.
+                (Call::CompareAndSet { expected, new }, _) => Step::Swap {
                     expected: numbers.of(expected),
                     new: numbers.of(new),
-                    swapped: reply.map(|reply| *reply == Reply::Swapped(true)),
                 },
             };
             operations.push(Operation {
@@ -388,19 +392,17 @@ impl Operation {
     fn writes(&self) -> Option<u32> {
         match self.step {
             Step::Put { value } => Some(value),
-            Step::CompareAndSet { new, swapped, .. } if swapped != Some(false) => Some(new),
-            Step::Get { .. } | Step::CompareAndSet { .. } => None,
+            Step::Swap { new, .. } => Some(new),
+            Step::Get { .. } | Step::NoSwap { .. } => None,
         }
     }
 
     /// The value that must have been there when this operation took effect.
     fn sees(&self) -> Option<u32> {
         match self.step {
-            Step::Get { found } => Some(found),
-            Step::CompareAndSet {
-                expected, swapped, ..
-            } if swapped != Some(false) => Some(expected),
-            Step::Put { .. } | Step::CompareAndSet { .. } => None,
+            Step::Get { found } | Step::NoSwap { found, .. } => Some(found),
+            Step::Swap { expected, .. } => Some(expected),
+            Step::Put { .. } => None,
         }
     }
 }
@@ -430,31 +432,14 @@ fn find_missing_ends(operations: &mut [Operation]) {
             && operations[writer].ended.is_none_or(|known| known > end)
         {
             operations[writer].ended = Some(end);
-            if let Step::CompareAndSet { swapped, .. } = &mut operations[writer].step {
-                *swapped = Some(true);
-            }
             open.push(writer);
         }
     }
 }
 
-/// Leaves out operations without an end that have written a value nobody saw.
-///
-/// This is not possible if a replacement failed because the value was not as expected. An
-/// operation that nobody saw may be the reason for that.
+/// Leaves out operations without an end that have written a value nobody saw. They explain
+/// nothing.
 fn drop_irrelevant(operations: &mut Vec<Operation>) {
-    let failed = |o: &Operation| {
-        matches!(
-            o.step,
-            Step::CompareAndSet {
-                swapped: Some(false),
-                ..
-            }
-        )
-    };
-    if operations.iter().any(failed) {
-        return;
-    }
     loop {
         let seen: BTreeSet<u32> = operations.iter().filter_map(Operation::sees).collect();
         let before = operations.len();
@@ -554,8 +539,6 @@ impl fmt::Display for Reply {
         match self {
             Self::Value(value) => Shown(value).fmt(f),
             Self::Done => f.write_str("done"),
-            Self::Swapped(true) => f.write_str("replaced"),
-            Self::Swapped(false) => f.write_str("not equal"),
         }
     }
 }
@@ -585,12 +568,15 @@ mod tests {
             let (call, reply) = match words[2..] {
                 ["get", "=", found] => (Call::Get, Reply::Value(value(found))),
                 ["put", new] => (Call::Put(value(new)), Reply::Done),
-                ["cas", expected, new, "=", swapped] => (
+                ["cas", expected, new, "=", answer] => (
                     Call::CompareAndSet {
                         expected: value(expected),
                         new: value(new),
                     },
-                    Reply::Swapped(swapped == "yes"),
+                    match answer {
+                        "done" => Reply::Done,
+                        found => Reply::Value(value(found)),
+                    },
                 ),
                 _ => panic!("cannot read {line:?}"),
             };
@@ -632,12 +618,12 @@ mod tests {
         accepts(
             "1 2 put a
              3 4 get = a
-             5 6 cas a b = yes
-             7 8 cas a c = no
+             5 6 cas a b = done
+             7 8 cas a c = b
              9 10 get = b
              11 12 put _
              13 14 get = _
-             15 16 cas _ d = yes
+             15 16 cas _ d = done
              17 18 get = d",
         );
     }
@@ -670,9 +656,11 @@ mod tests {
 
     #[test]
     fn only_one_of_two_competing_replacements_can_succeed() {
-        accepts("1 3 cas _ a = yes \n 2 4 cas _ b = no \n 5 6 get = a");
-        rejects("1 3 cas _ a = yes \n 2 4 cas _ b = yes");
-        rejects("1 3 cas _ a = no \n 2 4 cas _ b = no");
+        accepts("1 3 cas _ a = done \n 2 4 cas _ b = a \n 5 6 get = a");
+        rejects("1 3 cas _ a = done \n 2 4 cas _ b = done");
+        rejects("1 3 cas _ a = b \n 2 4 cas _ b = a");
+        // It must not fail if the value is as expected.
+        rejects("1 2 put a \n 3 4 cas a b = a");
     }
 
     #[test]
@@ -684,7 +672,7 @@ mod tests {
         // It cannot have happened before it was sent.
         rejects("1 2 put a \n 3 4 get = b \n 5 - put b");
         // The same for a replacement: here it explains why the other one failed.
-        accepts("1 - cas _ a = ? \n 2 3 cas _ b = no");
+        accepts("1 - cas _ a = ? \n 2 3 cas _ b = a");
         rejects("1 2 put c \n 3 - cas _ a = ? \n 4 5 get = a");
     }
 
@@ -751,9 +739,9 @@ mod tests {
                     Call::Get => (Reply::Value(state.clone()), state),
                     Call::Put(new) => (Reply::Done, new),
                     Call::CompareAndSet { expected, new } if expected == state => {
-                        (Reply::Swapped(true), new)
+                        (Reply::Done, new)
                     }
-                    Call::CompareAndSet { .. } => (Reply::Swapped(false), state),
+                    Call::CompareAndSet { .. } => (Reply::Value(state.clone()), state),
                 };
                 let fits = record.ended.as_ref().is_none_or(|(_, seen)| *seen == reply);
                 let mut others = rest.to_vec();
@@ -796,9 +784,11 @@ mod tests {
             } else if !open.is_empty() {
                 let (id, call) = open.swap_remove(rng.below(open.len() as u64) as usize);
                 let reply = match call {
-                    Call::Get => Reply::Value(any(rng, history.calls())),
+                    Call::CompareAndSet { .. } if rng.chance(1, 2) => Reply::Done,
+                    Call::Get | Call::CompareAndSet { .. } => {
+                        Reply::Value(any(rng, history.calls()))
+                    }
                     Call::Put(_) => Reply::Done,
-                    Call::CompareAndSet { .. } => Reply::Swapped(rng.chance(1, 2)),
                 };
                 if rng.chance(4, 5) {
                     history.finish(id, reply);
@@ -862,11 +852,12 @@ mod tests {
                             Reply::Done
                         }
                         Call::CompareAndSet { expected, new } => {
-                            let equal = expected == state;
-                            if equal {
+                            if expected == state {
                                 state = new;
+                                Reply::Done
+                            } else {
+                                Reply::Value(state.clone())
                             }
-                            Reply::Swapped(equal)
                         }
                     };
                     Client::Answered(id, reply)

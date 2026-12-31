@@ -32,7 +32,6 @@
 mod batch;
 mod block;
 mod bloom;
-mod codec;
 mod compaction;
 mod crc;
 mod engine;

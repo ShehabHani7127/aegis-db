@@ -2,23 +2,28 @@
 
 /// Reads values from the front of a byte slice.
 ///
-/// Every method returns `None` if the slice is too short. The file formats are protected
-/// by checksums, but a parser must still never panic on bad input.
+/// Every method returns `None` if the slice is too short. Files and network messages are
+/// protected by checksums, but a parser must still never panic on bad input.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Reader<'a> {
+pub struct Reader<'a> {
     rest: &'a [u8],
 }
 
 impl<'a> Reader<'a> {
-    pub(crate) fn new(bytes: &'a [u8]) -> Self {
+    /// Starts at the beginning of the slice.
+    #[must_use]
+    pub fn new(bytes: &'a [u8]) -> Self {
         Self { rest: bytes }
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    /// Whether everything has been read.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
         self.rest.is_empty()
     }
 
-    pub(crate) fn bytes(&mut self, len: usize) -> Option<&'a [u8]> {
+    /// Reads this many bytes.
+    pub fn bytes(&mut self, len: usize) -> Option<&'a [u8]> {
         let (bytes, rest) = self.rest.split_at_checked(len)?;
         self.rest = rest;
         Some(bytes)
@@ -30,20 +35,23 @@ impl<'a> Reader<'a> {
         Some(*array)
     }
 
-    pub(crate) fn u8(&mut self) -> Option<u8> {
+    /// Reads one byte.
+    pub fn u8(&mut self) -> Option<u8> {
         self.array().map(u8::from_le_bytes)
     }
 
-    pub(crate) fn u32(&mut self) -> Option<u32> {
+    /// Reads a `u32`.
+    pub fn u32(&mut self) -> Option<u32> {
         self.array().map(u32::from_le_bytes)
     }
 
-    pub(crate) fn u64(&mut self) -> Option<u64> {
+    /// Reads a `u64`.
+    pub fn u64(&mut self) -> Option<u64> {
         self.array().map(u64::from_le_bytes)
     }
 
     /// Reads a `u32` length, then that many bytes.
-    pub(crate) fn prefixed(&mut self) -> Option<&'a [u8]> {
+    pub fn prefixed(&mut self) -> Option<&'a [u8]> {
         let len = self.u32()?;
         self.bytes(len as usize)
     }
@@ -51,8 +59,8 @@ impl<'a> Reader<'a> {
 
 /// Appends a `u32` length, then the bytes.
 ///
-/// Lengths always fit: [`WriteBatch`](crate::WriteBatch) limits keys and values.
-pub(crate) fn put_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
+/// The bytes must be shorter than 4 GiB. Everything that is stored or sent has a much lower limit.
+pub fn put_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(bytes);
 }

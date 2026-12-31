@@ -5,10 +5,10 @@
 A distributed, transactional key-value and SQL database written from scratch in Rust, and
 tested by a deterministic simulator that injects crashes, disk faults and network partitions.
 
-> **Status: transactions work on a single machine, and the simulator is ready (M3).** AegisDB is a
-> crash-safe key-value store with serializable transactions. The simulator can already run a cluster
-> of programs, but the database itself is not replicated yet, and there is no SQL. The table below
-> shows what exists.
+> **Status: replication works (M4), but it is not connected to the transactions yet.** There are two
+> halves: a crash-safe key-value store with serializable transactions on one machine, and Raft
+> consensus that keeps a group of machines in agreement, in the simulator and over TCP. M5 joins them.
+> There is no SQL and no server to start yet. The table below shows what exists.
 
 ## The idea
 
@@ -29,7 +29,7 @@ correct. This approach was made well known by FoundationDB and TigerBeetle.
 | M1 | LSM storage engine | `aegis-storage` | Done |
 | M2 | MVCC and serializable transactions | `aegis-mvcc` | Done |
 | M3 | Deterministic simulator, linearizability checker | `aegis-sim` | Done |
-| M4 | Raft consensus | `aegis-raft` | Not started |
+| M4 | Raft consensus, TCP transport | `aegis-raft`, `aegis-cluster`, `aegis-server` | Done |
 | M5 | Sharding and two-phase commit | `aegis-cluster` | Not started |
 | M6 | SQL and benchmarks | `aegis-sql` | Not started |
 | M7 | Real cluster, chaos dashboard, report | `aegis-server` | Not started |
@@ -42,7 +42,7 @@ You need [rustup](https://rustup.rs). It installs the pinned Rust version by its
 cargo test
 ```
 
-Three tests are the most interesting, and all of them print what they went through.
+Four tests are the most interesting, and all of them print what they went through.
 
 The crash tests of the storage engine run random workloads on a simulated disk. They turn off the
 machine, or kill the program, at every single disk operation in turn, and check after recovery that
@@ -59,9 +59,16 @@ They check that the result is the same as if the transactions had run one after 
 cargo test -p aegis-mvcc --test interleavings -- --nocapture serializable
 ```
 
-The chaos tests run a small replicated store in the simulator, with 1,000 different seeds. They
-check that clients never see a wrong answer, that ten planted bugs are all found, and that the same
-seed always gives the same run:
+The chaos tests of Raft run a cluster of 3 or 5 servers with 2,000 different seeds, while machines
+lose power, programs are killed, the network splits, and somebody hunts the leader. The safety rules
+of Raft are checked after every event, and a linearizability checker looks at what the clients saw.
+The same seeds must also find 14 planted bugs:
+
+```bash
+cargo test -p aegis-cluster --test chaos -- --nocapture
+```
+
+The chaos tests of the simulator itself do the same with a much simpler store and 1,000 seeds:
 
 ```bash
 cargo test -p aegis-sim --test chaos -- --nocapture
@@ -70,7 +77,14 @@ cargo test -p aegis-sim --test chaos -- --nocapture
 This prints everything that happens in one run, here the one with seed 7:
 
 ```bash
-AEGIS_SEEDS=7 cargo test -p aegis-sim --test chaos a_correct_store_survives_everything -- --nocapture
+AEGIS_SEEDS=7 cargo test -p aegis-cluster --test chaos a_correct_cluster -- --nocapture
+```
+
+The same programs also run outside the simulator. This test starts three servers with real files and
+real TCP connections on your machine, and kills the leader five times:
+
+```bash
+cargo test -p aegis-server --test cluster
 ```
 
 Micro-benchmarks of the storage engine on your own disk:

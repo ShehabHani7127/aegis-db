@@ -1,11 +1,18 @@
-//! Sharding, and transactions that span shards.
+//! Replication, sharding, and transactions that span shards.
 //!
-//! The keyspace is split into shards, each replicated by its own Raft group. A
-//! transaction that touches several shards commits through two-phase commit. Its
-//! commit decision is itself a replicated log entry, so losing any one node, the
-//! coordinator included, cannot leave the transaction half applied.
+//! The keyspace is split into shards. Each shard is a group of [`Replica`]s on different
+//! servers, which agree on every change with Raft. A transaction that touches several shards
+//! commits through two-phase commit. Its commit decision is itself a replicated log entry, so
+//! losing any one server, the coordinator included, cannot leave the transaction half applied.
 //!
-//! See `DESIGN.md` section 7 for shard routing and section 8 for the commit protocol,
-//! its recovery rules and its invariants (`TP-*`).
+//! See `DESIGN.md` section 6 for replication, section 7 for shards, and section 8 for the
+//! commit protocol, its recovery rules and its invariants (`TP-*`).
 //!
-//! **Status:** no code yet. This crate is milestone M5.
+//! **Status:** replication exists since M4. Shards and two-phase commit are milestone M5.
+
+pub mod keys;
+mod replica;
+mod store;
+
+pub use keys::GroupId;
+pub use replica::{Answer, Replica, StateMachine};

@@ -10,4 +10,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Lets tests break safety rules on purpose. Never enabled in a real server, which
+# `aegis-server/tests/architecture.rs` checks.
+planted-bugs = []
+
 [dependencies]
+aegis-env.workspace = true
