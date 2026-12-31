@@ -592,8 +592,14 @@ real work began, because each hidden bug showed something that our chaos was mis
 | Old leaders that did not know about their successor | 499 times |
 | Planted bugs | 14 found with the same seeds, 13 of them by seed 61 or earlier. The slowest needs seed 959 |
 
-These numbers are printed by the chaos test. In addition, we searched 20,000 other seeds once and
-found nothing, and CI tries 20,000 new ones on every push.
+These numbers are printed by the chaos test. CI also tries 20,000 new seeds on every push.
+
+The first of these searches failed, at its seed number 18,729. No answer was wrong, but a client had
+waited for more than a second in a world without faults. We repeated the seed on our own machine and
+saw why. A server had started an election, written down "term 2", and crashed in the same instant.
+When it came back, the leader was still in term 1. It saw the higher number and stepped down, just as
+Raft demands, and the group needed a new election. So Raft was right, and our test was too impatient.
+Without the seed, this would have been a test that "sometimes fails, just run it again".
 
 We also planted 22 other mistakes by hand, mostly in the code around Raft. 20 were noticed. One of the others only
 made the database slower, by deleting the same entries again and again, and has a test now. The last

@@ -79,12 +79,14 @@ fn run(seed: u64, mistake: Option<Mistake>, tracing: Tracing) -> Run {
     // A server can be down for three more seconds.
     cluster.simulation.calm();
     cluster.run_for(4_000);
-    // Without faults, everything has to work again.
+    // Without faults, everything has to work again, but not at once. A server that comes back can
+    // know a later term than the leader. Then the leader steps down, and there is an election. So
+    // this client never gives up, and `finish` decides what is too long.
     let before = cluster.history.lock().unwrap().answers();
     let only_reads = Workload {
         operations: 12,
         writes: 0,
-        patience: 1_000,
+        patience: u64::from(u32::MAX),
         rest: 50,
         ..workload
     };
